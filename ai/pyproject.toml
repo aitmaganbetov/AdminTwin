@@ -89,3 +89,8 @@ python_version = "3.12"
 strict = true
 mypy_path = "src"
 packages = ["admintwin_ai"]
+
+# claude-agent-sdk — необязательная зависимость (extra subscription): в CI не ставится, импорт ленивый.
+[[tool.mypy.overrides]]
+module = ["claude_agent_sdk", "claude_agent_sdk.*"]
+ignore_missing_imports = true

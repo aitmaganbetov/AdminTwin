@@ -20,9 +20,11 @@ import (
 
 	"github.com/aitmaganbetov/admintwin/connectors/db"
 	"github.com/aitmaganbetov/admintwin/connectors/docker"
+	"github.com/aitmaganbetov/admintwin/connectors/hypervisor"
 	"github.com/aitmaganbetov/admintwin/connectors/internal/common"
 	"github.com/aitmaganbetov/admintwin/connectors/linux"
 	"github.com/aitmaganbetov/admintwin/connectors/network"
+	"github.com/aitmaganbetov/admintwin/connectors/snmp"
 	"github.com/aitmaganbetov/admintwin/services/discovery"
 	gateway "github.com/aitmaganbetov/admintwin/services/execution-gateway"
 	"github.com/aitmaganbetov/admintwin/services/inventory"
@@ -55,6 +57,8 @@ type Config struct {
 	Linux    linux.Options
 	Postgres db.Options
 	Forti    network.Options
+	Proxmox  hypervisor.Options
+	SNMP     snmp.Options
 }
 
 // Set — набор коннекторов.
@@ -65,6 +69,8 @@ type Set struct {
 	linux  *linux.Connector
 	pg     *db.Connector
 	forti  *network.Connector
+	pve    *hypervisor.Connector
+	snmp   *snmp.Connector
 	health *http.Client
 
 	mu    sync.Mutex
@@ -88,7 +94,7 @@ func New(cfg Config) *Set {
 	if cfg.CredentialCacheTTL == 0 {
 		cfg.CredentialCacheTTL = time.Minute
 	}
-	for _, l := range []**slog.Logger{&cfg.Docker.Logger, &cfg.Linux.Logger, &cfg.Postgres.Logger, &cfg.Forti.Logger} {
+	for _, l := range []**slog.Logger{&cfg.Docker.Logger, &cfg.Linux.Logger, &cfg.Postgres.Logger, &cfg.Forti.Logger, &cfg.Proxmox.Logger, &cfg.SNMP.Logger} {
 		if *l == nil {
 			*l = log
 		}
@@ -101,12 +107,12 @@ func New(cfg Config) *Set {
 		}
 	}
 	return &Set{cfg: cfg, log: log, docker: docker.New(cfg.Docker), linux: linux.New(cfg.Linux), pg: db.New(cfg.Postgres),
-		forti: network.New(cfg.Forti), health: hc, cache: map[string]cachedCred{}}
+		forti: network.New(cfg.Forti), pve: hypervisor.New(cfg.Proxmox), snmp: snmp.New(cfg.SNMP), health: hc, cache: map[string]cachedCred{}}
 }
 
 // Methods — поддерживаемые значения Connection.Method.
 func (s *Set) Methods() []string {
-	return []string{docker.Method, linux.Method, db.Method, network.Method}
+	return []string{docker.Method, linux.Method, db.Method, network.Method, hypervisor.Method, snmp.Method}
 }
 
 // --- движки исполнения ---
@@ -117,6 +123,9 @@ func (s *Set) Engines() map[string]gateway.Engine {
 		"docker_api": methodEngine{method: docker.Method, eng: s.docker},
 		"ssh_argv":   methodEngine{method: linux.Method, eng: s.linux.ArgvEngine()},
 		"builtin":    builtinEngine{s: s},
+
+		// создание ВМ Proxmox VE (runbook proxmox.vm.create)
+		"proxmox_api": methodEngine{method: hypervisor.Method, eng: s.pve.ProvisionEngine()},
 	}
 }
 
@@ -127,9 +136,11 @@ type methodEngine struct {
 }
 
 func (m methodEngine) Execute(ctx context.Context, req gateway.EngineRequest) (gateway.EngineResult, error) {
-	if err := requireMethod(&req.Asset, m.method); err != nil {
+	v, err := viewFor(&req.Asset, m.method)
+	if err != nil {
 		return gateway.EngineResult{}, err
 	}
+	req.Asset = *v
 	return m.eng.Execute(ctx, req)
 }
 
@@ -140,18 +151,36 @@ func (b builtinEngine) Execute(ctx context.Context, req gateway.EngineRequest) (
 	switch req.Action {
 	case "logs_rotate_cleanup":
 		return methodEngine{method: linux.Method, eng: b.s.linux.BuiltinEngine()}.Execute(ctx, req)
+	case linux.ActionAptInstall, linux.ActionAptUpgrade, linux.ActionDockerInstall, linux.ActionDockerRun, linux.ActionProjectDeploy:
+		// установка ПО и развёртывание по SSH (runbook linux.package.install и др.)
+		return methodEngine{method: linux.Method, eng: b.s.linux.InstallEngine()}.Execute(ctx, req)
 	}
 	return gateway.EngineResult{}, fmt.Errorf("builtin: unsupported action %q", req.Action)
 }
 
+// viewFor — копия актива, у которой Connection — подключение нужного метода (основное или из Access).
+// Коннектор всегда работает с одним подключением; секрет берётся по его CredentialRef.
+func viewFor(a *inventory.Asset, method string) (*inventory.Asset, error) {
+	if a == nil || (a.Connection == nil && len(a.Access) == 0) {
+		return nil, ErrNoConnection
+	}
+	c := a.ConnectionFor(method)
+	if c == nil || c.Method == "" {
+		have := ""
+		if a.Connection != nil {
+			have = a.Connection.Method
+		}
+		return nil, fmt.Errorf("%w: need %s, asset uses %s", ErrUnsupportedMethod, method, have)
+	}
+	v := a.Clone()
+	cc := *c
+	v.Connection = &cc
+	return &v, nil
+}
+
 func requireMethod(a *inventory.Asset, method string) error {
-	if a == nil || a.Connection == nil || a.Connection.Method == "" {
-		return ErrNoConnection
-	}
-	if a.Connection.Method != method {
-		return fmt.Errorf("%w: need %s, asset uses %s", ErrUnsupportedMethod, method, a.Connection.Method)
-	}
-	return nil
+	_, err := viewFor(a, method)
+	return err
 }
 
 // --- учётки ---
@@ -206,10 +235,13 @@ func (s *Set) Facts() gateway.Facts { return facts{s} }
 
 type facts struct{ s *Set }
 
-var _ gateway.Facts = facts{}
+var (
+	_ gateway.Facts        = facts{}
+	_ gateway.InstallFacts = facts{}
+)
 
-// resolve — актив tenant с подключением и read-only учёткой.
-func (f facts) resolve(ctx context.Context, tenantID, assetID string) (*inventory.Asset, gateway.Credential, error) {
+// resolve — актив tenant с подключением одного из методов (в порядке предпочтения) и read-only учёткой.
+func (f facts) resolve(ctx context.Context, tenantID, assetID string, methods ...string) (*inventory.Asset, gateway.Credential, error) {
 	if f.s.cfg.Inventory == nil {
 		return nil, gateway.Credential{}, errors.New("inventory is not configured: connectors fail closed")
 	}
@@ -217,11 +249,30 @@ func (f facts) resolve(ctx context.Context, tenantID, assetID string) (*inventor
 	if !ok {
 		return nil, gateway.Credential{}, ErrAssetNotFound
 	}
-	if a.Connection == nil || a.Connection.Method == "" {
+	if a.Connection == nil && len(a.Access) == 0 {
 		return nil, gateway.Credential{}, ErrNoConnection
 	}
-	cred, err := f.s.readOnly(ctx, a)
-	return a, cred, err
+	var v *inventory.Asset
+	var err error
+	if a.Connection != nil {
+		for _, m := range methods { // основное подключение — первым, если оно подходит
+			if a.Connection.Method == m {
+				v, err = viewFor(a, m)
+				break
+			}
+		}
+	}
+	for _, m := range methods {
+		if v != nil {
+			break
+		}
+		v, err = viewFor(a, m)
+	}
+	if v == nil {
+		return nil, gateway.Credential{}, err
+	}
+	cred, err := f.s.readOnly(ctx, v)
+	return v, cred, err
 }
 
 func (f facts) ctx() (context.Context, context.CancelFunc) {
@@ -231,11 +282,8 @@ func (f facts) ctx() (context.Context, context.CancelFunc) {
 func (f facts) ContainerRunning(tenantID, assetID, containerID string) (bool, error) {
 	ctx, cancel := f.ctx()
 	defer cancel()
-	a, cred, err := f.resolve(ctx, tenantID, assetID)
+	a, cred, err := f.resolve(ctx, tenantID, assetID, docker.Method)
 	if err != nil {
-		return false, err
-	}
-	if err := requireMethod(a, docker.Method); err != nil {
 		return false, err
 	}
 	return f.s.docker.ContainerRunning(ctx, a.Connection, cred, containerID)
@@ -244,7 +292,7 @@ func (f facts) ContainerRunning(tenantID, assetID, containerID string) (bool, er
 func (f facts) RestartsLastHour(tenantID, assetID, object string) (int, error) {
 	ctx, cancel := f.ctx()
 	defer cancel()
-	a, cred, err := f.resolve(ctx, tenantID, assetID)
+	a, cred, err := f.resolve(ctx, tenantID, assetID, docker.Method, linux.Method)
 	if err != nil {
 		return 0, err
 	}
@@ -260,24 +308,51 @@ func (f facts) RestartsLastHour(tenantID, assetID, object string) (int, error) {
 func (f facts) UnitActive(tenantID, assetID, unit string) (bool, error) {
 	ctx, cancel := f.ctx()
 	defer cancel()
-	a, cred, err := f.resolve(ctx, tenantID, assetID)
+	a, cred, err := f.resolve(ctx, tenantID, assetID, linux.Method)
 	if err != nil {
-		return false, err
-	}
-	if err := requireMethod(a, linux.Method); err != nil {
 		return false, err
 	}
 	return f.s.linux.UnitActive(ctx, *a, cred, unit)
 }
 
+// linuxFact — факт по SSH-подключению актива.
+func (f facts) linuxFact(tenantID, assetID string, fn func(context.Context, inventory.Asset, gateway.Credential) (bool, error)) (bool, error) {
+	ctx, cancel := f.ctx()
+	defer cancel()
+	a, cred, err := f.resolve(ctx, tenantID, assetID, linux.Method)
+	if err != nil {
+		return false, err
+	}
+	return fn(ctx, *a, cred)
+}
+
+func (f facts) PackageInstalled(tenantID, assetID, pkg string) (bool, error) {
+	return f.linuxFact(tenantID, assetID, func(ctx context.Context, a inventory.Asset, c gateway.Credential) (bool, error) {
+		return f.s.linux.PackageInstalled(ctx, a, c, pkg)
+	})
+}
+
+func (f facts) PackagesConsistent(tenantID, assetID string) (bool, error) {
+	return f.linuxFact(tenantID, assetID, f.s.linux.PackagesConsistent)
+}
+
+func (f facts) DockerContainerRunning(tenantID, assetID, name string) (bool, error) {
+	return f.linuxFact(tenantID, assetID, func(ctx context.Context, a inventory.Asset, c gateway.Credential) (bool, error) {
+		return f.s.linux.DockerContainerRunning(ctx, a, c, name)
+	})
+}
+
+func (f facts) ComposeProjectRunning(tenantID, assetID, project string) (bool, error) {
+	return f.linuxFact(tenantID, assetID, func(ctx context.Context, a inventory.Asset, c gateway.Credential) (bool, error) {
+		return f.s.linux.ComposeProjectRunning(ctx, a, c, project)
+	})
+}
+
 func (f facts) DiskUsagePercent(tenantID, assetID string) (float64, error) {
 	ctx, cancel := f.ctx()
 	defer cancel()
-	a, cred, err := f.resolve(ctx, tenantID, assetID)
+	a, cred, err := f.resolve(ctx, tenantID, assetID, linux.Method)
 	if err != nil {
-		return 0, err
-	}
-	if err := requireMethod(a, linux.Method); err != nil {
 		return 0, err
 	}
 	return f.s.linux.DiskUsagePercent(ctx, *a, cred)
@@ -286,11 +361,8 @@ func (f facts) DiskUsagePercent(tenantID, assetID string) (float64, error) {
 func (f facts) LogWritersHealthy(tenantID, assetID string) (bool, error) {
 	ctx, cancel := f.ctx()
 	defer cancel()
-	a, cred, err := f.resolve(ctx, tenantID, assetID)
+	a, cred, err := f.resolve(ctx, tenantID, assetID, linux.Method)
 	if err != nil {
-		return false, err
-	}
-	if err := requireMethod(a, linux.Method); err != nil {
 		return false, err
 	}
 	return f.s.linux.LogWritersHealthy(ctx, *a, cred)
@@ -306,7 +378,7 @@ func (f facts) HealthOK(tenantID, assetID, endpoint string) (bool, error) {
 	if !ok {
 		return false, ErrAssetNotFound
 	}
-	if a.Connection == nil {
+	if a.Connection == nil && len(a.Access) == 0 {
 		return false, ErrNoConnection
 	}
 	if endpoint == "" || endpoint != a.HealthEndpoint {
@@ -334,7 +406,12 @@ func (f facts) HealthOK(tenantID, assetID, endpoint string) (bool, error) {
 
 // --- discovery ---
 
-// Collectors — read-only сборщики для ssh, docker_api, postgres, fortigate_api.
+// Collectors — read-only сборщики для ssh, docker_api, postgres, fortigate_api, proxmox_api, snmpv3.
 func (s *Set) Collectors() []discovery.Collector {
-	return []discovery.Collector{s.linux.Collector(), s.docker.Collector(), s.pg.Collector(), s.forti.Collector()}
+	return []discovery.Collector{s.linux.Collector(), s.docker.Collector(), s.pg.Collector(), s.forti.Collector(), s.pve.Collector(), s.snmp.Collector()}
+}
+
+// ScanSSHHostKey — ключ SSH-сервера для подтверждения администратором (мастер подключения).
+func (s *Set) ScanSSHHostKey(ctx context.Context, address string, port int) (authorized, fingerprint string, err error) {
+	return linux.ScanHostKey(ctx, address, port, 10*time.Second)
 }

@@ -1,0 +1,31 @@
+# Базовая конфигурация сервера (Приложение B.2, SYS-001): установка ПО из allowlist, Docker Engine и обновления
+# пакетов. Исполнение — только runbook через Gateway после согласования (agent лишь предлагает change.propose).
+# Полный patch management с rings и rollback — SYS-003 (P1a, draft).
+capability_id: SYS-001
+version: 1.0.0
+domain: system_administration
+name: Базовая конфигурация Linux — установка пакетов, Docker, обновления
+tier: P1a
+mode: build
+owner_agent: linux-admin
+supporting_agents: [ai-commander, devops-engineer]
+standards: [STD-01, STD-10]
+operations:
+  - {level: observe,   tool: linux.service.status}
+  - {level: diagnose,  tool: linux.disk.usage}
+  - {level: recommend, tool: metrics.query}
+  - {level: propose,   tool: change.propose}
+  - {level: execute,   runbook: linux.package.install}
+  - {level: execute,   runbook: linux.docker.install}
+  - {level: execute,   runbook: linux.packages.upgrade}
+  - {level: verify,    runbook_step: linux.package.install.post_check}
+  - {level: verify,    runbook_step: linux.docker.install.post_check}
+  - {level: verify,    runbook_step: linux.packages.upgrade.post_check}
+asset_types: [linux_host, vm]
+preconditions: [asset_verified, legal_hold_absent, no_active_investigation]
+risk: medium
+autonomy_ceiling: operator
+approval_policy: matrix_11_4
+evidence_schema: [change_id, execution_log, package_status_after]
+tests: [connectors/linux/install_test.go, tests/e2e/install_runbooks_test.go]
+lifecycle_state: in_development

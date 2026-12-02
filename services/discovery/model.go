@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"encoding/json"
 	"net/netip"
 	"slices"
 	"sync"
@@ -74,6 +75,8 @@ type TargetInput struct {
 	CredentialRef string `json:"credential_ref"`
 	HostKey       string `json:"host_key,omitempty"`
 	TLSServerName string `json:"tls_server_name,omitempty"`
+	// TLSFingerprint — закреплённый SHA-256 отпечаток сертификата сервера.
+	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 }
 
 // Статусы задания (C.9).
@@ -112,6 +115,12 @@ type Finding struct {
 	RequiresAdmin    bool   `json:"requires_admin,omitempty"`
 	Applied          bool   `json:"applied"`
 	ConfirmedBy      string `json:"confirmed_by,omitempty"`
+	// MergedInto — объект сопоставлен с записью CMDB другого типа (ВМ из гипервизора ↔ хост по SSH):
+	// дубль не создаётся, источник добавляется к существующей записи. Значение — правило сопоставления.
+	MergedInto string `json:"merged_by,omitempty"`
+	// HostedOn — имя гипервизора, на котором размещена ВМ (по данным источника).
+	HostedOn   string            `json:"hosted_on,omitempty"`
+	Attributes map[string]string `json:"attributes,omitempty"`
 	// ClassificationIncomplete — environment/criticality/owner/data_class не заданы: execution заблокировано
 	// до классификации человеком (§8.3). Discovery эти атрибуты никогда не выставляет.
 	ClassificationIncomplete bool     `json:"classification_incomplete"`
@@ -119,14 +128,23 @@ type Finding struct {
 
 	observed inventory.Asset
 	deps     []ObservedDependency
+	// mergeType — итоговый тип при сопоставлении разных типов (vm/hypervisor точнее linux_host).
+	mergeType string
+	// primary — основной объект цели (получает подключение из задания и состояние связи).
+	primary bool
+	via     string
+	rawName string // имя, сообщённое источником (до объединения с существующей записью)
 }
 
 // TargetResult — итог по цели.
 type TargetResult struct {
-	Address    string  `json:"address"`
-	Method     string  `json:"method"`
-	Status     string  `json:"status"` // ok | error
-	Error      string  `json:"error,omitempty"`
+	Address string `json:"address"`
+	Method  string `json:"method"`
+	Status  string `json:"status"` // ok | error
+	Error   string `json:"error,omitempty"`
+	// ErrorClass — network_error | auth_failed | permission_denied | host_key_mismatch | tls_error | error.
+	ErrorClass string  `json:"error_class,omitempty"`
+	Hint       string  `json:"hint,omitempty"`
 	Confidence float64 `json:"confidence"`
 	Objects    int     `json:"objects"`
 }
@@ -143,21 +161,23 @@ type Summary struct {
 
 // Job — discovery job (C.9).
 type Job struct {
-	ID         string         `json:"id"`
-	TenantID   string         `json:"tenant_id"`
-	ScopeID    string         `json:"scope_id"`
-	Status     string         `json:"status"`
-	Targets    []TargetInput  `json:"targets"`
-	Results    []TargetResult `json:"results"`
-	Findings   []Finding      `json:"findings"`
-	Summary    Summary        `json:"summary"`
-	CreatedBy  string         `json:"created_by"`
-	CreatedAt  time.Time      `json:"created_at"`
-	StartedAt  *time.Time     `json:"started_at"`
-	FinishedAt *time.Time     `json:"finished_at"`
-	EvidenceID string         `json:"evidence_id,omitempty"`
-	Digest     string         `json:"evidence_digest,omitempty"`
-	Error      string         `json:"error,omitempty"`
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+	ScopeID  string `json:"scope_id"`
+	// ConnectionID — подключение (services/infra), от имени которого запущено задание.
+	ConnectionID string         `json:"connection_id,omitempty"`
+	Status       string         `json:"status"`
+	Targets      []TargetInput  `json:"targets"`
+	Results      []TargetResult `json:"results"`
+	Findings     []Finding      `json:"findings"`
+	Summary      Summary        `json:"summary"`
+	CreatedBy    string         `json:"created_by"`
+	CreatedAt    time.Time      `json:"created_at"`
+	StartedAt    *time.Time     `json:"started_at"`
+	FinishedAt   *time.Time     `json:"finished_at"`
+	EvidenceID   string         `json:"evidence_id,omitempty"`
+	Digest       string         `json:"evidence_digest,omitempty"`
+	Error        string         `json:"error,omitempty"`
 }
 
 func (j *Job) clone() *Job {
@@ -239,4 +259,21 @@ func (m *MemoryRepo) GetJob(tenantID, id string) (*Job, bool) {
 		return nil, false
 	}
 	return j.clone(), true
+}
+
+// MarshalJSON отдаёт пустые списки вместо null: задание, упавшее до сбора (ошибка связи или
+// учётки), не имеет результатов и находок, а клиенты перебирают их без проверок на null.
+func (j Job) MarshalJSON() ([]byte, error) {
+	type plain Job
+	p := plain(j)
+	if p.Targets == nil {
+		p.Targets = []TargetInput{}
+	}
+	if p.Results == nil {
+		p.Results = []TargetResult{}
+	}
+	if p.Findings == nil {
+		p.Findings = []Finding{}
+	}
+	return json.Marshal(p)
 }

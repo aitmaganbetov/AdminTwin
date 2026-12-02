@@ -16,6 +16,11 @@ export const can = {
   viewAssets: (id: Identity | null) =>
     has(id, "platform_super_admin", "tenant_admin", "it_manager", "engineer", "operator", "compliance_manager", "auditor", "viewer"),
   runDiscovery: (id: Identity | null) => has(id, "tenant_admin", "engineer"),
+  deleteConnection: (id: Identity | null) => has(id, "tenant_admin"),
+  /** Подключение подписки/ключей AI-провайдеров tenant (§6.8: только Tenant Admin). */
+  manageAiProviders: (id: Identity | null) => has(id, "tenant_admin"),
+  /** окна обслуживания и режим автономности (PUT /tenant/policy, только Tenant Admin) */
+  manageTenantPolicy: (id: Identity | null) => has(id, "tenant_admin"),
   createAiTask: (id: Identity | null) => has(id, "tenant_admin", "it_manager", "engineer", "operator"),
   proposeChange: (id: Identity | null) => has(id, "tenant_admin", "it_manager", "engineer", "operator"),
   breakGlass: (id: Identity | null) => has(id, "tenant_admin", "it_manager"),

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense } from "react";
 import { Icon } from "@/components/Icon";
-import { DataState, PageHeader, StatusBadge, TableWrap } from "@/components/ui";
+import { DataState, PageHeader, Pagination, StatusBadge, TableWrap, usePaged } from "@/components/ui";
 import { CHANGE_STATUSES } from "@/lib/api/types";
 import { useApi, useAuth } from "@/lib/auth/AuthProvider";
 import { useAssets } from "@/lib/hooks";
@@ -41,6 +41,7 @@ function Changes() {
   const res = useResource(() => api.changes(status || undefined), [api, status], { intervalMs: 5000 });
 
   const setStatus = (s: string) => router.replace(s ? `${pathname}?status=${encodeURIComponent(s)}` : pathname);
+  const pager = usePaged(res.data?.items ?? []);
 
   return (
     <>
@@ -80,15 +81,27 @@ function Changes() {
             </button>
           ))}
         </div>
+        {status ? (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setStatus("")}>
+            {t("common.resetFilters")}
+          </button>
+        ) : null}
       </div>
-      <DataState res={res} isEmpty={(d) => d.items.length === 0} emptyText={t("changes.empty")}>
-        {(d) => (
+      <DataState
+        res={res}
+        isEmpty={(d) => d.items.length === 0}
+        emptyText={t("changes.empty")}
+        filtered={!!status}
+        onReset={() => setStatus("")}
+      >
+        {() => (
+          <>
           <TableWrap label={t("nav.changes")}>
             <table data-testid="changes-table">
               <thead>
                 <tr>
-                  <th scope="col">{t("common.created")}</th>
                   <th scope="col">{t("change.runbook")}</th>
+                  <th scope="col">{t("common.created")}</th>
                   <th scope="col">{t("change.asset")}</th>
                   <th scope="col">{t("change.risk")}</th>
                   <th scope="col">{t("change.type")}</th>
@@ -97,13 +110,12 @@ function Changes() {
                 </tr>
               </thead>
               <tbody>
-                {d.items.map((c) => (
+                {pager.slice.map((c) => (
                   <tr key={c.id}>
-                    <td className="nowrap">
-                      <Link href={`/changes/${c.id}`}>{fmtDate(c.created_at)}</Link>
-                    </td>
                     <td>
-                      <code>{c.runbook_id}</code>
+                      <Link href={`/changes/${c.id}`} className="mono">
+                        {c.runbook_id}
+                      </Link>
                       <span className="muted small">@{c.runbook_version}</span>
                       {c.dry_run ? (
                         <>
@@ -112,6 +124,7 @@ function Changes() {
                         </>
                       ) : null}
                     </td>
+                    <td className="nowrap">{fmtDate(c.created_at)}</td>
                     <td>{assets.byId.get(c.asset_id)?.name || c.asset_id}</td>
                     <td>
                       <StatusBadge kind="risk" value={c.risk} />
@@ -126,6 +139,8 @@ function Changes() {
               </tbody>
             </table>
           </TableWrap>
+          <Pagination pager={pager} />
+          </>
         )}
       </DataState>
     </>

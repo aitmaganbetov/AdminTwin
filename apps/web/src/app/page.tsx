@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useMemo } from "react";
 import { useKillSwitch } from "@/components/AppShell";
+import { Icon } from "@/components/Icon";
 import { Badge, DataState, Empty, PageHeader, ProblemView, StatusBadge, TableWrap } from "@/components/ui";
 import { SEVERITIES, type Change, type Execution } from "@/lib/api/types";
 import { useApi, useAuth } from "@/lib/auth/AuthProvider";
@@ -36,52 +37,30 @@ export default function CommandCenterPage() {
   }, [incidents.data]);
 
   const ks = kill?.data;
+  const killOn = !!ks && (ks.tenant.active || ks.platform.active);
+  const openIncidents = Object.values(bySeverity).reduce((a, b) => a + b, 0);
   return (
     <>
       <PageHeader title={t("nav.commandCenter")} subtitle={t("cc.subtitle", { actor: identity?.actorId || "" })} />
 
-      <div className="grid grid-4" style={{ marginBottom: 16 }}>
-        <section className="card" aria-labelledby="cc-kill">
-          <h2 id="cc-kill" className="stat-label">
-            {t("cc.killSwitch")}
-          </h2>
-          {kill?.error ? (
-            <ProblemView error={kill.error} />
-          ) : ks ? (
-            <>
-              <p className="stat" data-testid="cc-kill-state">
-                {ks.tenant.active || ks.platform.active ? t("kill.state.active") : t("kill.state.inactive")}
-              </p>
-              <p className="small muted">
-                {ks.platform.active ? t("kill.scope.platform") : t("kill.scope.tenant")}
-                {ks.tenant.active && ks.tenant.reason ? ` — ${ks.tenant.reason}` : ""}
-              </p>
-              <Link href="/settings" className="small">
-                {t("kill.banner.manage")}
-              </Link>
-            </>
-          ) : (
-            <p className="muted">{t("common.loading")}</p>
-          )}
-        </section>
-        <section className="card" aria-labelledby="cc-wait">
+      <div className="kpi-grid">
+        <section className="card kpi" aria-labelledby="cc-wait" data-tone={waiting.length > 0 ? "warning" : undefined}>
           <h2 id="cc-wait" className="stat-label">
             {t("cc.waitingApproval")}
           </h2>
           <p className="stat">{changes.data ? waiting.length : "…"}</p>
-          <Link href="/changes?status=waiting_approval" className="small">
-            {t("cc.openApprovals")}
-          </Link>
+          <p className="kpi-note">{changes.data ? (waiting.length > 0 ? t("cc.attention") : t("cc.noAttention")) : " "}</p>
+          <Link href="/changes?status=waiting_approval">{t("cc.openApprovals")}</Link>
         </section>
-        <section className="card" aria-labelledby="cc-inc">
+        <section className="card kpi" aria-labelledby="cc-inc" data-tone={openIncidents > 0 ? "danger" : undefined}>
           <h2 id="cc-inc" className="stat-label">
             {t("cc.openIncidents")}
           </h2>
           {incidents.error?.kind === "module-unavailable" ? (
-            <p className="small muted">{t("module.unavailable.title")}</p>
+            <p className="kpi-note">{t("module.unavailable.title")}</p>
           ) : (
             <>
-              <p className="stat">{incidents.data ? Object.values(bySeverity).reduce((a, b) => a + b, 0) : "…"}</p>
+              <p className="stat">{incidents.data ? openIncidents : "…"}</p>
               <div className="row">
                 {SEVERITIES.filter((s) => bySeverity[s]).map((s) => (
                   <span key={s} className="row" style={{ gap: 4 }}>
@@ -89,21 +68,78 @@ export default function CommandCenterPage() {
                   </span>
                 ))}
               </div>
+              <Link href="/incidents">{t("common.viewAll")}</Link>
             </>
           )}
         </section>
-        <section className="card" aria-labelledby="cc-health">
+        <section className="card kpi" aria-labelledby="cc-kill" data-tone={killOn ? "danger" : undefined}>
+          <h2 id="cc-kill" className="stat-label">
+            {t("cc.killSwitch")}
+          </h2>
+          {kill?.error ? (
+            <ProblemView error={kill.error} />
+          ) : ks ? (
+            <>
+              <p className="stat-text" data-testid="cc-kill-state">
+                {killOn ? <Badge tone="critical">{t("kill.state.active")}</Badge> : t("kill.state.inactive")}
+              </p>
+              <p className="kpi-note">
+                {ks.platform.active ? t("kill.scope.platform") : t("kill.scope.tenant")}
+                {ks.tenant.active && ks.tenant.reason ? ` — ${ks.tenant.reason}` : ""}
+              </p>
+              <Link href="/settings">{t("kill.banner.manage")}</Link>
+            </>
+          ) : (
+            <p className="muted">{t("common.loading")}</p>
+          )}
+        </section>
+        <section className="card kpi" aria-labelledby="cc-health" data-tone={health.data && health.data.status !== "ok" ? "danger" : undefined}>
           <h2 id="cc-health" className="stat-label">
             {t("nav.health")}
           </h2>
-          <p className="stat">{health.data ? <Badge tone={health.data.status === "ok" ? "success" : "danger"}>{health.data.status}</Badge> : "…"}</p>
-          <p className="small muted">
+          <p className="stat-text">
+            {health.data ? (
+              <Badge tone={health.data.status === "ok" ? "success" : "danger"}>
+                <Icon name={health.data.status === "ok" ? "check" : "warning"} size={14} />
+                {health.data.status === "ok" ? t("cc.health.ok") : t("cc.health.down")}
+              </Badge>
+            ) : (
+              "…"
+            )}
+          </p>
+          <p className="kpi-note">
             {t("cc.assets")}: {assets.data ? assets.list.length : "…"}
           </p>
+          <Link href="/health">{t("common.viewAll")}</Link>
         </section>
       </div>
 
-      <div className="grid grid-2">
+      <div className="grid grid-2" style={{ marginBottom: 16 }}>
+        <section className="card" aria-labelledby="cc-approvals">
+          <div className="card-title">
+            <h2 id="cc-approvals">{t("cc.waitingApproval")}</h2>
+            <Link href="/changes?status=waiting_approval" className="small">
+              {t("common.viewAll")}
+            </Link>
+          </div>
+          <DataState res={changes} isEmpty={() => waiting.length === 0} emptyText={t("cc.noWaiting")}>
+            {() => (
+              <ul className="steps steps-wide">
+                {waiting.slice(0, 6).map((c) => (
+                  <li key={c.id}>
+                    <StatusBadge kind="risk" value={c.risk} />
+                    <div>
+                      <Link href={`/changes/${c.id}`}>{c.runbook_id}</Link>{" "}
+                      <span className="muted small">
+                        {assets.byId.get(c.asset_id)?.name || c.asset_id} · {c.author_id} · {fmtDate(c.created_at)}
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </DataState>
+        </section>
         <section className="card" aria-labelledby="cc-incidents">
           <div className="card-title">
             <h2 id="cc-incidents">{t("cc.incidentsBySeverity")}</h2>
@@ -143,34 +179,9 @@ export default function CommandCenterPage() {
           </DataState>
         </section>
 
-        <section className="card" aria-labelledby="cc-approvals">
-          <div className="card-title">
-            <h2 id="cc-approvals">{t("cc.waitingApproval")}</h2>
-            <Link href="/changes?status=waiting_approval" className="small">
-              {t("common.viewAll")}
-            </Link>
-          </div>
-          <DataState res={changes} isEmpty={() => waiting.length === 0} emptyText={t("cc.noWaiting")}>
-            {() => (
-              <ul className="steps steps-wide">
-                {waiting.slice(0, 6).map((c) => (
-                  <li key={c.id}>
-                    <StatusBadge kind="risk" value={c.risk} />
-                    <div>
-                      <Link href={`/changes/${c.id}`}>{c.runbook_id}</Link>{" "}
-                      <span className="muted small">
-                        {assets.byId.get(c.asset_id)?.name || c.asset_id} · {c.author_id} · {fmtDate(c.created_at)}
-                      </span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </DataState>
-        </section>
       </div>
 
-      <section className="card" aria-labelledby="cc-exec" style={{ marginTop: 16 }}>
+      <section className="card" aria-labelledby="cc-exec" style={{ marginBottom: 16 }}>
         <div className="card-title">
           <h2 id="cc-exec">{t("cc.recentExecutions")}</h2>
         </div>
@@ -184,7 +195,7 @@ export default function CommandCenterPage() {
                     <th scope="col">{t("change.runbook")}</th>
                     <th scope="col">{t("change.asset")}</th>
                     <th scope="col">{t("change.execution")}</th>
-                    <th scope="col">{t("change.status")}</th>
+                    <th scope="col">{t("cc.changeStatus")}</th>
                     <th scope="col">{t("change.evidence")}</th>
                   </tr>
                 </thead>
@@ -202,7 +213,7 @@ export default function CommandCenterPage() {
                       <td>
                         <StatusBadge kind="change" value={ch.status} />
                       </td>
-                      <td>{ex.result?.evidence_id ? <code>{ex.result.evidence_id.slice(0, 8)}…</code> : "—"}</td>
+                      <td>{ex.result?.evidence_id ? <code title={ex.result.evidence_id}>{ex.result.evidence_id.slice(0, 8)}…</code> : "—"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -212,12 +223,14 @@ export default function CommandCenterPage() {
         </DataState>
       </section>
 
-      <section className="card" aria-labelledby="cc-onb" style={{ marginTop: 16 }}>
+      <section className="card" aria-labelledby="cc-onb">
         <div className="card-title">
           <h2 id="cc-onb">{t("onboarding.title")}</h2>
           <span className="small muted">{t("onboarding.goal")}</span>
         </div>
-        <ol className="small">
+        <details>
+          <summary>{t("onboarding.show")}</summary>
+          <ol>
           {(
             [
               "onboarding.tenant",
@@ -235,7 +248,8 @@ export default function CommandCenterPage() {
           ).map((k) => (
             <li key={k}>{t(k)}</li>
           ))}
-        </ol>
+          </ol>
+        </details>
       </section>
     </>
   );

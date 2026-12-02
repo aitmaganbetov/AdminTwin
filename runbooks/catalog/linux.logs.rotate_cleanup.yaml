@@ -1,12 +1,15 @@
 # ТЗ §11.3: allowlist каталогов; dry-run показывает объём; preflight проверяет legal_hold
 # и активные расследования (§9.1, §11.6, T-LH-001).
 id: linux.logs.rotate_cleanup
-version: 1.0.0
+version: 1.1.0
 title: Ротация и очистка журналов
 risk: medium
 change_type_default: normal
 scope:
   - asset_type: linux_host
+  # ВМ с гостевым доступом по SSH (найдена гипервизором и подключена в гостевую ОС). Без SSH-подключения
+  # движок ssh_argv не исполняет шаг (fail closed): доступа «через гипервизор» для этого runbook нет.
+  - asset_type: vm
 modes_allowed: [operator, autonomous]
 parameters:
   directory:

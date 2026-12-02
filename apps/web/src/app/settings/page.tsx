@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useKillSwitch } from "@/components/AppShell";
 import { Icon } from "@/components/Icon";
+import { MaintenanceWindowsCard } from "@/components/MaintenanceWindows";
 import { Badge, Dialog, Notice, PageHeader, ProblemView } from "@/components/ui";
 import { isApiError, type ApiError } from "@/lib/api/problem";
 import type { KillSwitchState } from "@/lib/api/types";
@@ -22,6 +23,7 @@ export default function SettingsPage() {
       <PageHeader title={t("nav.settings")} subtitle={t("settings.subtitle")} />
       <div className="stack">
         <KillSwitchCard />
+        <MaintenanceWindowsCard />
         <div className="grid grid-2">
           <section className="card" aria-labelledby="set-ui">
             <h2 id="set-ui">{t("settings.interface")}</h2>

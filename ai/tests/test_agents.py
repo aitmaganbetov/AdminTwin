@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -28,8 +30,12 @@ def test_mvp_agents_loaded(tool_registry: ToolRegistry) -> None:
 def test_mvp_runbooks_match_spec() -> None:
     agents = {a.id: a for a in load_agents()}
     proposable = set().union(*(a.allowed_runbooks for a in agents.values()))
-    assert proposable == {"docker.container.restart", "linux.service.restart",
-                          "linux.logs.rotate_cleanup"}
+    # Агент может предложить только runbook, который есть в каталоге исполнения (§11.3).
+    catalog = Path(__file__).resolve().parents[2] / "runbooks" / "catalog"
+    known = {p.stem for p in catalog.glob("*.yaml")}
+    assert proposable <= known, sorted(proposable - known)
+    assert {"docker.container.restart", "linux.service.restart",
+            "linux.logs.rotate_cleanup"} <= proposable
     assert "change.propose" not in agents["ai-commander"].allowed_tools
 
 

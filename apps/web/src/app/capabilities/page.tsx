@@ -38,7 +38,7 @@ export default function CapabilitiesPage() {
             ))}
           </div>
         </div>
-        <DataState res={caps} isEmpty={(d) => (d.items || []).length === 0} emptyText={t("capabilities.empty")}>
+        <DataState res={caps} isEmpty={(d) => (d.items || []).length === 0} emptyText={t("capabilities.empty")} filtered={!!tier} onReset={() => setTier("")}>
           {(d) => (
             <TableWrap label={t("capabilities.title")}>
               <table data-testid="capabilities-table">

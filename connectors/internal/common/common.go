@@ -3,14 +3,17 @@
 package common
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aitmaganbetov/admintwin/services/discovery"
@@ -28,6 +31,7 @@ func FromDiscovery(c discovery.Credential) gateway.Credential {
 	return gateway.Credential{
 		Username: c.Username, Password: c.Password, PrivateKey: c.PrivateKey, Token: c.Token,
 		ClientCert: c.ClientCert, ClientKey: c.ClientKey, CACert: c.CACert,
+		AuthPassword: c.AuthPassword, PrivPassword: c.PrivPassword, AuthProtocol: c.AuthProtocol, PrivProtocol: c.PrivProtocol, ContextName: c.ContextName,
 	}
 }
 
@@ -36,6 +40,7 @@ func ToDiscovery(c gateway.Credential) discovery.Credential {
 	return discovery.Credential{
 		Username: c.Username, Password: c.Password, PrivateKey: c.PrivateKey, Token: c.Token,
 		ClientCert: c.ClientCert, ClientKey: c.ClientKey, CACert: c.CACert,
+		AuthPassword: c.AuthPassword, PrivPassword: c.PrivPassword, AuthProtocol: c.AuthProtocol, PrivProtocol: c.PrivProtocol, ContextName: c.ContextName,
 	}
 }
 
@@ -71,6 +76,9 @@ func HostPort(addr string, port, def int) string {
 type TLSOptions struct {
 	ServerName string
 	SkipVerify bool // только при явном Connection.TLSSkipVerify=true; журналируется предупреждение
+	// PinSHA256 — закреплённый отпечаток сертификата сервера (hex, с двоеточиями или без): цепочка CA
+	// не проверяется, принимается только сертификат с этим SHA-256 (подтверждён администратором).
+	PinSHA256 string
 	// RequireClientCert — для mTLS (Docker API): без клиентского сертификата — отказ.
 	RequireClientCert bool
 	Component         string // для журнала
@@ -98,6 +106,25 @@ func TLSConfig(o TLSOptions, cred gateway.Credential, log *slog.Logger) (*tls.Co
 	} else if o.RequireClientCert {
 		return nil, fmt.Errorf("%s: mutual TLS requires client certificate and key in vault", o.Component)
 	}
+	if o.PinSHA256 != "" && !o.SkipVerify {
+		want, ok := normalizePin(o.PinSHA256)
+		if !ok {
+			return nil, fmt.Errorf("%s: tls fingerprint is not a SHA-256 hex value", o.Component)
+		}
+		comp := o.Component
+		// Проверка цепочки заменена сравнением отпечатка листового сертификата (pinning).
+		cfg.InsecureSkipVerify = true //nolint:gosec // проверка выполняется в VerifyConnection по закреплённому отпечатку
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return fmt.Errorf("%s: tls: server presented no certificate", comp)
+			}
+			sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+			if hex.EncodeToString(sum[:]) != want {
+				return fmt.Errorf("%s: tls: certificate fingerprint mismatch (the server certificate changed; confirm the new one)", comp)
+			}
+			return nil
+		}
+	}
 	if o.SkipVerify {
 		if log == nil {
 			log = slog.Default()
@@ -107,6 +134,19 @@ func TLSConfig(o TLSOptions, cred gateway.Credential, log *slog.Logger) (*tls.Co
 		cfg.InsecureSkipVerify = true //nolint:gosec // только по явному флагу актива, с предупреждением
 	}
 	return cfg, nil
+}
+
+// normalizePin — отпечаток SHA-256 в нижнем регистре без разделителей.
+func normalizePin(s string) (string, bool) {
+	r := strings.NewReplacer(":", "", " ", "", "-", "")
+	h := strings.ToLower(r.Replace(strings.TrimSpace(s)))
+	if len(h) != 64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(h); err != nil {
+		return "", false
+	}
+	return h, true
 }
 
 // Logger возвращает журнал по умолчанию, если не задан.

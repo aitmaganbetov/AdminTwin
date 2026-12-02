@@ -1,0 +1,140 @@
+# Создание ВМ в Proxmox VE одним из двух способов (ровно один из параметров template / iso):
+#   - template: полный клон существующего шаблона (template=1) + настройка через cloud-init;
+#   - iso: пустая ВМ с новым диском (disk_gb обязателен) и установочным ISO, который уже лежит
+#     в хранилище Proxmox (volid вида local:iso/имя.iso). Cloud-init не применяется: параметры
+#     ip (кроме dhcp), gateway, dns, ci_user, ssh_public_key, ci_password_hash запрещены; ОС ставит
+#     человек через консоль Proxmox. os_type (по умолчанию l26) — только с iso; для Windows диск
+#     sata0 и сеть e1000, для win11 ещё q35 + OVMF + efidisk0 + tpmstate0.
+# Только Proxmox VE (VMware, Hyper-V и физические серверы — вне области runbook).
+#
+# Согласование человеком — всегда: risk medium + change_type_default normal, а modes_allowed не содержит
+# autonomous. Поэтому Policy Engine никогда не одобряет его автоматически (в operator и autonomous —
+# 1 согласующий: Engineer области или IT Manager / Tenant Admin; в advisor/observer — только предложение),
+# а tenant не может внести его в autonomous_medium_runbooks (API отклоняет такой runbook).
+#
+# Проверки, специфичные для Proxmox (шаблон существует и это шаблон / ISO есть в содержимом хранилища
+# узла, имя ВМ свободно в кластере, свободная память узла, место в хранилище, мост, диск cloud-init),
+# выполняет движок proxmox_api — в dry-run и перед любой записью.
+#
+# Компенсация: если после создания ВМ этим запуском (клон или пустая ВМ с ISO) шаг исполнения
+# (настройка, resize, запуск) завершился ошибкой, движок proxmox_api сам удаляет именно эту ВМ (DELETE ?purge=1) и пишет итог
+# в stdout/evidence (поле compensation). Другие ВМ не изменяются. Если ВМ создана, но post_check не
+# прошёл, ВМ остаётся для разбора человеком (notify + escalate ниже).
+#
+# Права учётной записи Proxmox (сверх PVEAuditor для discovery): VM.Clone (шаблон), VM.Allocate,
+# VM.Config.CPU/Memory/Network/Cloudinit/Disk, VM.PowerMgmt (новая ВМ), Datastore.AllocateSpace и
+# Datastore.Audit (хранилище), SDN.Use (мост), Sys.Audit (узел). Для iso дополнительно
+# VM.Config.CDROM/Options/HWType (новая ВМ) и Datastore.Audit на хранилище с ISO.
+# Подробно — connectors/hypervisor/provision.go.
+id: proxmox.vm.create
+version: 1.0.0
+title: Создание ВМ Proxmox VE из шаблона (cloud-init) или с ISO
+risk: medium
+change_type_default: normal
+scope:
+  - asset_type: hypervisor             # узел Proxmox VE (discovery proxmox_api, attributes.platform=proxmox_ve)
+modes_allowed: [operator]            # без autonomous: автоисполнение без согласования невозможно
+parameters:
+  name:
+    type: string                     # DNS-метка: строчные буквы, цифры, дефис
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    max_length: 63
+  node:
+    type: string                     # по умолчанию — узел целевого актива
+    pattern: "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+    max_length: 63
+    required: false
+  template:
+    type: string                     # имя шаблона или его vmid; должен существовать и иметь template=1
+    pattern: "^([1-9][0-9]{2,8}|[A-Za-z0-9]([A-Za-z0-9.-]{0,61}[A-Za-z0-9])?)$"
+    max_length: 63
+    required: false                  # ровно одно из template / iso (проверяет движок)
+  iso:
+    type: string                     # volid ISO в хранилище узла, например local:iso/ubuntu-24.04-live-server-amd64.iso;
+                                     # без пробелов, запятых и '=' (значение идёт в строку свойств Proxmox)
+    pattern: "^[A-Za-z][A-Za-z0-9_.-]{0,63}:iso/[A-Za-z0-9_.+()-]{1,200}\\.iso$"
+    max_length: 270
+    required: false
+  os_type:
+    type: string                     # ostype Proxmox; только с iso, по умолчанию l26 (подставляет движок)
+    enum: [l26, win11, win10, win8, win7, wvista, wxp, w2k, solaris, other]
+    required: false
+  cores:
+    type: integer
+    minimum: 1
+    maximum: 64
+  memory_mb:
+    type: integer
+    minimum: 512
+    maximum: 262144
+  disk_gb:
+    type: integer                    # template: только увеличение диска шаблона, не задан — размер шаблона;
+                                     # iso: размер нового диска, обязателен
+    minimum: 1
+    maximum: 4096
+    required: false
+  bridge:
+    type: string
+    pattern: "^vmbr[0-9]{1,4}$"
+  ip:
+    type: string                     # "dhcp" или IPv4/префикс (тогда обязателен gateway)
+    pattern: "^(dhcp|((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9]))$"
+    default: dhcp
+  gateway:
+    type: string                     # только вместе со статическим ip; из той же подсети
+    pattern: "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$"
+    required: false
+  ssh_public_key:
+    type: string                     # один открытый ключ OpenSSH; тип в теле ключа проверяет движок
+    pattern: "^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) [A-Za-z0-9+/]{16,}={0,3}( [A-Za-z0-9@._+-]{1,128})?$"
+    max_length: 8192
+    required: false
+  ci_user:
+    type: string                     # пользователь cloud-init
+    pattern: "^[a-z_][a-z0-9_-]{0,31}$"
+    required: false
+  ci_password_hash:
+    type: string                     # пароль пользователя cloud-init — только хэш SHA-512 crypt ($6$…), его считает
+                                     # браузер; открытый пароль в ChangeRequest, журнал и evidence не попадает
+    pattern: "^\\$6\\$[./A-Za-z0-9]{1,16}\\$[./A-Za-z0-9]{86}$"
+    required: false
+  dns:
+    type: string                     # DNS-серверы (nameserver cloud-init): 1–3 адреса IPv4 через пробел
+    pattern: "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])( ((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){0,2}$"
+    max_length: 47
+    required: false
+  storage:
+    type: string                     # по умолчанию — хранилище диска шаблона (iso: local-lvm или первое хранилище образов узла)
+    pattern: "^[A-Za-z]([A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$"
+    required: false
+  start:
+    type: boolean
+    default: true
+preflight:
+  - check: asset_verified
+  - check: environment_matches_policy
+  - check: legal_hold_absent
+  - check: no_active_investigation
+  - check: maintenance_window_ok
+execute:
+  engine: proxmox_api                # REST API Proxmox VE, не shell
+  action: vm_create
+  timeout_s: 900
+  supports_dry_run: true             # dry-run: только проверки и план, без записи
+post_check:
+  - check: proxmox_vm_present        # ВМ существует (и running, если start=true)
+  - check: proxmox_vm_guest_ip       # IP от qemu-guest-agent — по возможности, не блокирует
+    if_defined: true
+rollback: none
+compensation:
+  - action: notify_service_owner
+  - action: escalate_incident_severity
+    when: post_check_failed
+side_effects: [vm_created, storage_allocated, node_memory_reserved, ip_address_consumed]
+rate_limit: 10/hour/asset
+owner: platform-team
+certified_by: [tenant_admin]
+tests:
+  - connectors/hypervisor/provision_test.go
+  - connectors/proxmox_runbook_test.go
+  - services/execution-gateway/runbook/runbook_test.go

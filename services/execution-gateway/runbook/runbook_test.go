@@ -167,3 +167,77 @@ func TestCatalogRejectsInvalidFile(t *testing.T) {
 		t.Fatal("catalog with an invalid runbook must fail to load (fail closed)")
 	}
 }
+
+// proxmox.vm.create: всегда согласование человеком; строгие схемы параметров.
+func TestProxmoxVMCreateRunbook(t *testing.T) {
+	c := loadCatalog(t)
+	rb, ok := c.Get("proxmox.vm.create")
+	if !ok {
+		t.Fatal("proxmox.vm.create must be in the catalog")
+	}
+	if rb.Risk != RiskMedium || rb.ChangeTypeDefault != "normal" || rb.AllowsMode(ModeAutonomous) || rb.Execute.Engine != "proxmox_api" ||
+		rb.Execute.Action != "vm_create" || !rb.Execute.DryRun || !rb.HasPreflight("maintenance_window_ok") || rb.AssetTypes()[0] != "hypervisor" {
+		t.Fatalf("approval semantics / execution: %+v", rb)
+	}
+	good := map[string]any{"name": "app-01", "template": "ubuntu-24.04-cloud", "cores": 2, "memory_mb": 2048, "bridge": "vmbr0",
+		"ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq3m6bH2Cy5zH1h5f5yYQ3m0y1n0f3s9oUu7x2k9pQ1 ops@host"}
+	out, err := rb.ValidateParams(good, nil)
+	if err != nil {
+		t.Fatalf("valid params rejected: %v", err)
+	}
+	if out["ip"] != "dhcp" || out["start"] != true {
+		t.Fatalf("defaults not applied: %v", out)
+	}
+	if _, ok := out["os_type"]; ok {
+		t.Fatalf("os_type must have no catalog default (it is allowed only with iso): %v", out)
+	}
+	// Установка с ISO: template не обязателен; ровно одно из template / iso проверяет движок.
+	iso := map[string]any{"name": "app-01", "iso": "local:iso/ubuntu-24.04-live-server-amd64.iso", "os_type": "win11", "cores": 2,
+		"memory_mb": 2048, "disk_gb": 40, "bridge": "vmbr0"}
+	if _, err := rb.ValidateParams(iso, nil); err != nil {
+		t.Fatalf("valid ISO params rejected: %v", err)
+	}
+	for _, p := range []string{"template", "iso", "os_type"} {
+		if _, ok := rb.Parameters[p]; !ok {
+			t.Fatalf("parameter %s must be declared", p)
+		}
+	}
+	with := func(k string, v any) map[string]any {
+		m := map[string]any{}
+		for a, b := range good {
+			m[a] = b
+		}
+		m[k] = v
+		return m
+	}
+	for name, p := range map[string]map[string]any{
+		"bad_name_upper":    with("name", "App-01"),
+		"bad_name_dash":     with("name", "-app"),
+		"bad_name_long":     with("name", strings.Repeat("a", 64)),
+		"bad_name_inject":   with("name", "app;reboot"),
+		"cores_zero":        with("cores", 0),
+		"cores_high":        with("cores", 65),
+		"memory_low":        with("memory_mb", 256),
+		"disk_high":         with("disk_gb", 4097),
+		"bad_bridge":        with("bridge", "eth0"),
+		"bad_bridge_inject": with("bridge", "vmbr0,firewall=0"),
+		"bad_ssh_type":      with("ssh_public_key", "ssh-dss AAAAB3NzaC1kc3MAAACBAP1234567890"),
+		"bad_ssh_newline":   with("ssh_public_key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq3m6bH2Cy5zH1h5f5y\nssh-rsa AAAA"),
+		"bad_ip":            with("ip", "10.0.0.300/24"),
+		"bad_ip_noprefix":   with("ip", "10.0.0.5"),
+		"bad_gateway":       with("gateway", "gw.local"),
+		"bad_template":      with("template", "../9000"),
+		"bad_storage":       with("storage", "local lvm"),
+		"bad_ci_user":       with("ci_user", "root:x"),
+		"unknown_param":     with("cipassword", "secret"),
+		"bad_iso_comma":     with("iso", "local:iso/x.iso,media=disk"),
+		"bad_iso_space":     with("iso", "local:iso/my disk.iso"),
+		"bad_iso_dir":       with("iso", "local:images/x.iso"),
+		"bad_iso_ext":       with("iso", "local:iso/x.img"),
+		"bad_os_type":       with("os_type", "win12"),
+	} {
+		if _, err := rb.ValidateParams(p, nil); !problem.Is(err, problem.InvalidParams) {
+			t.Errorf("%s: want invalid-params, got %v", name, err)
+		}
+	}
+}

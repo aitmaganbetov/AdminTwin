@@ -80,6 +80,25 @@ class ProfileRegistry:
                     f"profile '{p.id}' downgrades to unknown profile '{p.downgrade_to}'"
                 )
 
+    def register(self, profile: ModelProfile, provider: LLMProvider) -> None:
+        """Добавить/заменить профиль на лету (подписка, подключённая из панели)."""
+        if profile.provider != provider.provider_id:
+            raise ProviderConfigError(
+                f"profile '{profile.id}' references '{profile.provider}', "
+                f"got provider '{provider.provider_id}'")
+        if profile.downgrade_to is not None and profile.downgrade_to not in self._profiles:
+            raise ProviderConfigError(
+                f"profile '{profile.id}' downgrades to unknown profile '{profile.downgrade_to}'")
+        self._providers[profile.provider] = provider
+        self._profiles[profile.id] = profile
+
+    def unregister(self, profile_id: str) -> None:
+        profile = self._profiles.pop(profile_id, None)
+        if profile is None:
+            return
+        if not any(p.provider == profile.provider for p in self._profiles.values()):
+            self._providers.pop(profile.provider, None)
+
     def __contains__(self, profile_id: object) -> bool:
         return profile_id in self._profiles
 

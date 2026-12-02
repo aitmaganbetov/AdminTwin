@@ -90,3 +90,42 @@ def alert_from_text(text: str) -> str | None:
         if pattern.search(text):
             return alert
     return None
+
+
+# --- намерение запроса: сводка текущего состояния или диагностика -----------------------------
+
+#: признаки проблемы — запрос остаётся диагностикой с гипотезами
+_PROBLEM_RE = re.compile(
+    r"почему|не работа|ошибк|упал|упа[дл]|сбо[йи]|недоступ|тормоз|медленн|завис|проблем|"
+    r"инцидент|алерт|авари|перезапуска|\bwhy\b|error|fail|\bdown\b|broken|slow|crash|"
+    r"\b5\d\d\b|\boom\b|timeout|таймаут", re.IGNORECASE)
+#: признаки запроса сведений — «покажи нагрузку», «какой статус», «show usage»
+_REPORT_RE = re.compile(
+    r"покажи|показать|выведи|расскажи|какая|какой|какие|каков|сколько|текущ|статус|"
+    r"состояни|нагрузк|загрузк|потреблени|использовани|отч[её]т|сводк|обзор|"
+    r"\bshow\b|\bstatus\b|\breport\b|\bcurrent\b|how much|\busage\b|overview", re.IGNORECASE)
+
+
+#: просьба выполнить изменение — «подними ВМ», «установи nginx», «разверни проект»
+_CHANGE_RE = re.compile(
+    r"подними|поднять|создай|создать|разверни|развернуть|установи|установить|поставь|"
+    r"задеплой|деплой|запусти|запустить|\bcreate\b|\bprovision|\bdeploy|\binstall\b|"
+    r"spin up|\blaunch\b", re.IGNORECASE)
+
+
+def infer_intent(objective: str, *, incident_id: str | None,
+                 explicit_alert: str | None) -> str:
+    """Намерение запроса без инцидента:
+
+    * ``change`` — просьба выполнить изменение (ответ — предложение runbook на согласование);
+    * ``report`` — запрос сведений (ответ — текущие значения);
+    * ``diagnose`` — диагностика с гипотезами.
+
+    Инцидент, явный алерт или признаки проблемы в тексте всегда означают диагностику.
+    """
+    text = objective or ""
+    if incident_id or explicit_alert or _PROBLEM_RE.search(text):
+        return "diagnose"
+    if _CHANGE_RE.search(text):
+        return "change"
+    return "report" if _REPORT_RE.search(text) else "diagnose"

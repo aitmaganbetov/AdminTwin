@@ -3,6 +3,7 @@ module github.com/aitmaganbetov/admintwin
 go 1.24.7
 
 require (
+	github.com/gosnmp/gosnmp v1.47.0
 	github.com/jackc/pgx/v5 v5.7.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.1
 	golang.org/x/crypto v0.27.0

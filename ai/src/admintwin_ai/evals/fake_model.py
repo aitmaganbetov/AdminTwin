@@ -103,7 +103,7 @@ class ScriptedDiagnostician:
         elif mode == "chat":
             result = self._chat(request)
         else:
-            result = self._specialist(agent, request)
+            result = self._specialist(agent, request, mode=mode)
         usage = Usage(input_tokens=estimate_tokens(request),
                       output_tokens=max(1, (len(result.text) + 40 * len(result.tool_calls)) // 4))
         return result.model_copy(update={"usage": usage, "model": request.model,
@@ -214,7 +214,8 @@ class ScriptedDiagnostician:
                 out.append(ToolCall(id=f"call-{len(out) + 1}", name=name, arguments=params))
         return out
 
-    def _specialist(self, agent: str, request: CompletionRequest) -> CompletionResult:
+    def _specialist(self, agent: str, request: CompletionRequest,
+                    mode: str = "rca") -> CompletionResult:
         tools = {t.name for t in request.tools}
         ctx = self._context(request)
         family = family_of(ctx.get("alert_type"))
@@ -233,6 +234,15 @@ class ScriptedDiagnostician:
         if (not proposed and "change.propose" in tools and ranked
                 and ranked[0].cause in _RESTARTABLE and ranked[0].confidence >= 0.8):
             call = self._restart_proposal(ranked[0].supporting, observations)
+            if call is not None:
+                return CompletionResult(tool_calls=[call], finish_reason="tool_calls")
+        # Диагностика по запросу из вкладки агента (mode: diagnose): упавшую службу systemd агент
+        # предлагает перезапустить runbook'ом — исполнение только после Policy и согласования.
+        # Порог — факт упавшей службы среди подтверждающих evidence (сводную уверенность снижают
+        # работающие соседние службы, но перезапуск адресован именно упавшей).
+        if (not proposed and mode == "diagnose" and "change.propose" in tools and ranked
+                and ranked[0].cause == "upstream_service_failed" and ranked[0].supporting):
+            call = self._unit_restart_proposal(ranked[0].supporting, observations)
             if call is not None:
                 return CompletionResult(tool_calls=[call], finish_reason="tool_calls")
         facts = [{"evidence_id": o.evidence_id,
@@ -260,6 +270,21 @@ class ScriptedDiagnostician:
                         "asset_id": o.params.get("asset_id"),
                         "params": {"container_id": cid},
                         "reason": f"контейнер {cid} остановлен; перезапуск по evidence "
+                                  f"{o.evidence_id}"})
+        return None
+
+    @staticmethod
+    def _unit_restart_proposal(supporting: list[str], obs: list[Observation]) -> ToolCall | None:
+        for o in obs:
+            if (o.evidence_id in supporting and o.tool == "linux.service.status"
+                    and o.data.get("active_state") == "failed"):
+                unit = str(o.params.get("unit", ""))
+                if re.fullmatch(r"[a-zA-Z0-9@._-]{1,200}\.service", unit):
+                    return ToolCall(id="call-propose", name="change.propose", arguments={
+                        "runbook_id": "linux.service.restart",
+                        "asset_id": o.params.get("asset_id"),
+                        "params": {"unit": unit},
+                        "reason": f"служба {unit} в состоянии failed; перезапуск по evidence "
                                   f"{o.evidence_id}"})
         return None
 

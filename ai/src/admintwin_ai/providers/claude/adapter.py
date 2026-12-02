@@ -58,8 +58,9 @@ from admintwin_ai.providers.tool_format import (
 
 SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
-#: supported_capabilities по режимам. Подписочный канал (Claude Agent SDK)
-#: не даёт единого tool-calling формата AdminTwin и закрыт release gate ADR-007.
+#: supported_capabilities по режимам. Подписочный канал (Claude Agent SDK, release gate
+#: ADR-007): tool-calling и structured output эмулируются текстовым протоколом
+#: (providers/subscription.py), embeddings нет.
 CLAUDE_MODE_CAPABILITIES: dict[ConnectionMode, ProviderCapabilities] = {
     ConnectionMode.API_KEY: ProviderCapabilities(
         tool_calling=True,
@@ -69,8 +70,8 @@ CLAUDE_MODE_CAPABILITIES: dict[ConnectionMode, ProviderCapabilities] = {
         max_context=1_000_000,
     ),
     ConnectionMode.SUBSCRIPTION: ProviderCapabilities(
-        tool_calling=False,
-        structured_output=False,
+        tool_calling=True,
+        structured_output=True,
         streaming=True,
         embeddings=False,
         max_context=200_000,

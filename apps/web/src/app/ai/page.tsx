@@ -1,5 +1,6 @@
 "use client";
 
+import { AiSubscriptionCard } from "@/components/AiSubscription";
 import { Badge, DataState, Notice, PageHeader, TableWrap } from "@/components/ui";
 import { useApi } from "@/lib/auth/AuthProvider";
 import { useI18n } from "@/lib/i18n/I18nProvider";
@@ -22,9 +23,21 @@ export default function AiPage() {
   return (
     <>
       <PageHeader title={t("nav.ai")} subtitle={t("ai.subtitle")} />
-      <Notice tone="info" title={t("ai.readonly.title")}>
-        <p className="small">{t("ai.readonly.text")}</p>
-      </Notice>
+      {providers.data && (providers.data as { offline_fake?: boolean }).offline_fake ? (
+        <Notice tone="warning" title={t("ai.offlineFake.title")}>
+          <p className="small">{t("ai.offlineFake.text")}</p>
+        </Notice>
+      ) : providers.data && providers.data.items.length === 0 ? (
+        <Notice tone="warning" title={t("ai.noProviders.title")}>
+          <p className="small">{t("ai.noProviders.text")}</p>
+        </Notice>
+      ) : null}
+      <AiSubscriptionCard
+        onChange={() => {
+          providers.reload();
+          profiles.reload();
+        }}
+      />
       <div className="grid grid-2">
         <section className="card" aria-labelledby="ai-prov">
           <h2 id="ai-prov">{t("ai.providers")}</h2>
@@ -48,7 +61,10 @@ export default function AiPage() {
                         </td>
                         <td>{str(p.kind)}</td>
                         <td>{str(p.mode)}</td>
-                        <td>{p.status ? <Badge tone={p.status === "ok" || p.status === "healthy" ? "success" : "warning"}>{p.status}</Badge> : "—"}</td>
+                        <td>
+                          {p.status ? <Badge tone={p.status === "ok" || p.status === "healthy" ? "success" : "warning"}>{p.status}</Badge> : "—"}
+                          {p.last_error ? <div className="small muted">{String(p.last_error)}</div> : null}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

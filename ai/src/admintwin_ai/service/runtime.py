@@ -28,6 +28,12 @@ from admintwin_ai.providers.base import LLMProvider
 from admintwin_ai.routing.router import Router, TenantAIPolicy
 from admintwin_ai.service.core_audit import CoreAuditSink
 from admintwin_ai.service.settings import ConfigurationError, ServiceSettings
+from admintwin_ai.service.sublogin import CLILoginLauncher, LoginLauncher
+from admintwin_ai.service.subscriptions import (
+    RunnerFactory,
+    SubscriptionManager,
+    make_runner_factory,
+)
 from admintwin_ai.tools import ChangeProposeHandler, ToolInvoker, build_tool_registry
 from admintwin_ai.tools.http_backend import HttpReadBackend
 from admintwin_ai.tools.read import ReadBackend
@@ -51,6 +57,7 @@ class Runtime:
     orchestrator: Orchestrator
     profiles: ProfileRegistry
     router: Router
+    subscriptions: SubscriptionManager
 
     def provider_states(self, *, probe: bool = False) -> list[dict[str, Any]]:
         states: list[dict[str, Any]] = []
@@ -65,6 +72,13 @@ class Runtime:
                 "circuit": snapshot.get(p.id, "closed"),
                 "last_error": breaker.last_error or None,
             }
+            if p.owner_tenant_id:
+                item["owner_tenant_id"] = p.owner_tenant_id
+            limit_state = getattr(provider, "limit_state", None)
+            if callable(limit_state):
+                limit = limit_state()
+                # состояние лимита подписки (§6.7): allowed / allowed_warning / rejected
+                item["subscription_limit"] = limit.model_dump() if limit is not None else None
             if probe:
                 try:
                     h = provider.health(p.model)
@@ -119,7 +133,9 @@ def build_runtime(settings: ServiceSettings, *,
                   audit: AuditSink | None = None,
                   provider_clients: Mapping[str, Any] | None = None,
                   ledger: BudgetLedger | None = None,
-                  agent_profile_override: str | None = None) -> Runtime:
+                  agent_profile_override: str | None = None,
+                  subscription_runner_factory: RunnerFactory | None = None,
+                  subscription_login_launcher: LoginLauncher | None = None) -> Runtime:
     agents_list = load_agents()
     if agent_profile_override:
         # один профиль для всех агентов (сравнение провайдеров на одном dataset, §6.10)
@@ -133,8 +149,13 @@ def build_runtime(settings: ServiceSettings, *,
                         "offline model (dev/CI only)")
             registry = fake_registry(agent_profile_ids(plain_agents))
         elif settings.ai_config:
+            if settings.subscription_enabled:
+                log.warning("ADMINTWIN_AI_SUBSCRIPTION_ENABLED=true: subscription channels "
+                            "(Claude Agent SDK / Codex CLI) are on; allowed only for Enterprise "
+                            "with the customer's own account, legal sign-off ADR-007 (§6.8)")
             registry = build_registry(load_config(settings.ai_config), EnvSecretResolver(),
-                                      clients=provider_clients)
+                                      clients=provider_clients,
+                                      subscription_enabled=settings.subscription_enabled)
         else:
             registry = ProfileRegistry([], {})
             log.warning("ADMINTWIN_AI_CONFIG is not set: no LLM providers; agent tasks will be "
@@ -163,7 +184,15 @@ def build_runtime(settings: ServiceSettings, *,
     agents = AgentRegistry(agents_list, tools=tools,
                            profiles=registry if configured else None)
     invoker = ToolInvoker(tools, costs, assets=read_backend)
-    tenant_policy = load_tenant_policies(settings.tenant_policies)
+    subscriptions = SubscriptionManager(
+        registry, router.breakers, enabled=settings.subscription_enabled,
+        store_dir=settings.subscription_dir,
+        base_policy=load_tenant_policies(settings.tenant_policies),
+        runner_factory=subscription_runner_factory or make_runner_factory(
+            claude_cli=settings.claude_cli, codex_cli=settings.codex_cli),
+        login_launcher=subscription_login_launcher or CLILoginLauncher(
+            claude_cli=settings.claude_cli, codex_cli=settings.codex_cli))
+    tenant_policy = subscriptions.policy
 
     def embedder(texts: Sequence[str]) -> list[list[float]] | None:
         commander = agents.get("ai-commander")
@@ -181,6 +210,7 @@ def build_runtime(settings: ServiceSettings, *,
         core=CoreClient(settings.core_url, service_token=settings.service_token,
                         client=core_async),
         tenant_policy=tenant_policy, settings=settings.engine, budgets=settings.budgets,
-        llm_configured=bool(configured))
+        # подписку можно подключить из панели и без ADMINTWIN_AI_CONFIG
+        llm_configured=bool(configured) or settings.subscription_enabled)
     return Runtime(settings=settings, orchestrator=orchestrator, profiles=registry,
-                   router=router)
+                   router=router, subscriptions=subscriptions)

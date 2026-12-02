@@ -160,3 +160,102 @@ func TestOrchestratorProxy(t *testing.T) {
 		t.Fatal("core must keep working without the orchestrator")
 	}
 }
+
+// Подписка AI-провайдера: управляет только Tenant Admin; tenant и роли — из проверенной идентичности;
+// учётные данные уходят в оркестратор телом запроса и не возвращаются клиенту.
+func TestAISubscriptionProxy(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	var body map[string]any
+	var hdr http.Header
+	mux := http.NewServeMux()
+	ok := func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.Path)
+		hdr = r.Header.Clone()
+		if r.Method == http.MethodPut {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"enabled":true,"items":[{"kind":"claude","connected":true,"credential_hint":"…7890"}]}`))
+	}
+	for _, p := range []string{"GET /v1/ai/subscriptions", "PUT /v1/ai/subscriptions/{kind}", "DELETE /v1/ai/subscriptions/{kind}",
+		"POST /v1/ai/subscriptions/{kind}/test", "GET /v1/ai/providers", "GET /v1/ai/model-profiles", "GET /v1/ai/usage",
+		"POST /v1/ai/subscriptions/{kind}/login", "GET /v1/ai/subscriptions/{kind}/login", "DELETE /v1/ai/subscriptions/{kind}/login",
+		"POST /v1/ai/subscriptions/{kind}/login/code"} {
+		mux.HandleFunc(p, ok)
+	}
+	orch := httptest.NewServer(mux)
+	defer orch.Close()
+	a, err := app.New(app.Config{Root: "../..", FixturesPath: "../../infra/dev/fixtures.yaml", DevAuth: true, Simulator: true,
+		ServiceToken: serviceToken, OrchestratorURL: orch.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.Server.Handler())
+	defer srv.Close()
+	e := &env{t: t, app: a, srv: srv}
+
+	const token = "sk-ant-oat01-secret-token-1234567890"
+	if r := e.do(engineerA, "PUT", "/api/v1/ai/subscriptions/claude", map[string]any{"credential": token}); r.Status != 403 {
+		t.Fatalf("engineer connects a subscription: %d %s", r.Status, r.Raw)
+	}
+	if r := e.do(engineerA, "DELETE", "/api/v1/ai/subscriptions/claude", nil); r.Status != 403 {
+		t.Fatalf("engineer disconnects a subscription: %d", r.Status)
+	}
+	for _, p := range []string{"/api/v1/ai/subscriptions", "/api/v1/ai/providers", "/api/v1/ai/model-profiles", "/api/v1/ai/usage"} {
+		if r := e.do(engineerA, "GET", p, nil); r.Status != 200 {
+			t.Fatalf("engineer reads %s: %d", p, r.Status)
+		}
+	}
+	r := e.do(adminA, "PUT", "/api/v1/ai/subscriptions/claude", map[string]any{"credential": token, "model": "default", "tenant_id": tenantB})
+	if r.Status != 200 || strings.Contains(r.Raw, token) {
+		t.Fatalf("admin connects: %d %s", r.Status, r.Raw)
+	}
+	mu.Lock()
+	if body["credential"] != token || body["tenant_id"] != nil || hdr.Get("X-AdminTwin-Tenant") != tenantA ||
+		!strings.Contains(hdr.Get("X-AdminTwin-Roles"), "tenant_admin") || hdr.Get("X-AdminTwin-Service-Token") != serviceToken {
+		t.Fatalf("upstream request: body=%v tenant=%s roles=%s", body, hdr.Get("X-AdminTwin-Tenant"), hdr.Get("X-AdminTwin-Roles"))
+	}
+	mu.Unlock()
+	if r := e.do(adminA, "POST", "/api/v1/ai/subscriptions/claude/test", map[string]any{}); r.Status != 200 {
+		t.Fatalf("admin tests: %d", r.Status)
+	}
+	if r := e.do(engineerA, "POST", "/api/v1/ai/subscriptions/claude/login", map[string]any{}); r.Status != 403 {
+		t.Fatalf("engineer starts a subscription login: %d", r.Status)
+	}
+	for _, c := range []struct{ method, path string }{
+		{"POST", "/api/v1/ai/subscriptions/claude/login"}, {"GET", "/api/v1/ai/subscriptions/claude/login"},
+		{"POST", "/api/v1/ai/subscriptions/claude/login/code"}, {"DELETE", "/api/v1/ai/subscriptions/claude/login"},
+	} {
+		if r := e.do(adminA, c.method, c.path, map[string]any{"code": "abc#def"}); r.Status != 200 {
+			t.Fatalf("admin %s %s: %d %s", c.method, c.path, r.Status, r.Raw)
+		}
+	}
+	if r := e.do(adminA, "DELETE", "/api/v1/ai/subscriptions/claude", nil); r.Status != 200 {
+		t.Fatalf("admin disconnects: %d", r.Status)
+	}
+	if r := e.do(adminA, "PUT", "/api/v1/ai/subscriptions/..%2Fkill", map[string]any{"credential": token}); r.Status == 200 {
+		t.Fatalf("path traversal reached the orchestrator: %s", r.Raw)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, g := range got {
+		if strings.Contains(g, "kill") {
+			t.Fatalf("unexpected upstream call: %s", g)
+		}
+	}
+	if !contains(anySlice(got), "PUT /v1/ai/subscriptions/claude") || !contains(anySlice(got), "POST /v1/ai/subscriptions/claude/test") ||
+		!contains(anySlice(got), "DELETE /v1/ai/subscriptions/claude") {
+		t.Fatalf("upstream calls: %v", got)
+	}
+}
+
+func anySlice(s []string) []any {
+	out := make([]any, len(s))
+	for i, v := range s {
+		out[i] = v
+	}
+	return out
+}

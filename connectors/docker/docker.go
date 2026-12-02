@@ -271,7 +271,7 @@ func (collector) Method() string { return Method }
 // Collect — хост docker_host; Objects["container"] — короткие (12 символов) ID всех контейнеров:
 // именно эти значения принимает параметр container_id runbook docker.container.restart.
 func (k collector) Collect(ctx context.Context, t discovery.Target, cred discovery.Credential) (discovery.Observation, error) {
-	conn := &inventory.Connection{Method: Method, Address: t.Address, Port: t.Port, CredentialRef: t.CredentialRef, TLSServerName: t.TLSServerName}
+	conn := &inventory.Connection{Method: Method, Address: t.Address, Port: t.Port, CredentialRef: t.CredentialRef, TLSServerName: t.TLSServerName, TLSFingerprint: t.TLSFingerprint}
 	cl, err := dial(conn, common.FromDiscovery(cred), k.c.o)
 	if err != nil {
 		return discovery.Observation{}, err

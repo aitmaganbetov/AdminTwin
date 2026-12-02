@@ -34,6 +34,11 @@ export default function AssetsPage() {
     );
   }, [assets.list, q, env]);
   const envs = useMemo(() => [...new Set(assets.list.map((a) => a.environment).filter(Boolean))].sort(), [assets.list]);
+  const filteredOn = !!q.trim() || !!env;
+  const resetFilters = () => {
+    setQ("");
+    setEnv("");
+  };
   const incomplete = assets.list.filter((a) => missingClassification(a).length > 0).length;
 
   return (
@@ -60,8 +65,19 @@ export default function AssetsPage() {
             ))}
           </select>
         </div>
+        {filteredOn ? (
+          <button type="button" className="btn btn-ghost" onClick={resetFilters}>
+            {t("common.resetFilters")}
+          </button>
+        ) : null}
       </div>
-      <DataState res={assets} isEmpty={() => filtered.length === 0} emptyText={t("assets.empty")}>
+      <DataState
+        res={assets}
+        isEmpty={() => filtered.length === 0}
+        emptyText={t("assets.empty")}
+        filtered={filteredOn && assets.list.length > 0}
+        onReset={resetFilters}
+      >
         {() => (
           <TableWrap label={t("nav.assets")}>
             <table data-testid="assets-table">
@@ -71,7 +87,7 @@ export default function AssetsPage() {
                   <th scope="col">{t("asset.type")}</th>
                   <th scope="col">{t("asset.environment")}</th>
                   <th scope="col">{t("asset.ring")}</th>
-                  <th scope="col">{t("asset.tier")}</th>
+                  <th scope="col" className="num">{t("asset.tier")}</th>
                   <th scope="col">{t("asset.criticality")}</th>
                   <th scope="col">{t("asset.dataClass")}</th>
                   <th scope="col">{t("asset.owner")}</th>
@@ -87,16 +103,18 @@ export default function AssetsPage() {
                   return (
                     <tr key={a.id}>
                       <th scope="row">
-                        <span>{a.name}</span>
+                        <strong>{a.name}</strong>
                         <br />
-                        <span className="mono small muted">{a.id}</span>
+                        <span className="mono small muted" title={a.id}>
+                          {a.id}
+                        </span>
                       </th>
                       <td>
                         <code>{a.type}</code>
                       </td>
                       <td>{te("env", a.environment)}</td>
                       <td>{a.ring || "—"}</td>
-                      <td>{a.service_tier ?? "—"}</td>
+                      <td className="num">{a.service_tier ?? "—"}</td>
                       <td>{te("st.risk", a.criticality)}</td>
                       <td>
                         <Badge tone={DATA_CLASS_TONE[a.data_class] ?? "neutral"}>{te("dataClass", a.data_class)}</Badge>

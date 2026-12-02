@@ -145,7 +145,10 @@ func TestDevFeaturesRefusedInProductionConfig(t *testing.T) {
 		"simulator + OIDC": {Simulator: true, OIDCIssuer: "https://sso.example", OIDCAudience: "x"},
 		"dev auth + Vault": {DevAuth: true, Getenv: env(map[string]string{"VAULT_ADDR": "https://vault"})},
 		"dev auth + DB":    {DevAuth: true, DatabaseURL: "postgres://x@127.0.0.1:1/x", Getenv: env(nil)},
-		"simulator + DB":   {Simulator: true, DatabaseURL: "postgres://x@127.0.0.1:1/x", Getenv: env(nil)},
+		// Локальная разработка с OpenBao: только явный флаг, только localhost и без симулятора.
+		"dev auth + remote Vault with flag": {DevAuth: true, Getenv: env(map[string]string{"VAULT_ADDR": "https://vault.example", "ADMINTWIN_ALLOW_DEV_WITH_VAULT": "true"})},
+		"simulator + local Vault with flag": {Simulator: true, Getenv: env(map[string]string{"VAULT_ADDR": "http://127.0.0.1:8200", "ADMINTWIN_ALLOW_DEV_WITH_VAULT": "true"})},
+		"simulator + DB":                    {Simulator: true, DatabaseURL: "postgres://x@127.0.0.1:1/x", Getenv: env(nil)},
 	}
 	for name, cfg := range cases {
 		cfg.Root = "../.."

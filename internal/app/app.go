@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,6 +29,7 @@ import (
 	"github.com/aitmaganbetov/admintwin/pkg/killswitch"
 	"github.com/aitmaganbetov/admintwin/pkg/metrics"
 	"github.com/aitmaganbetov/admintwin/pkg/oidc"
+	"github.com/aitmaganbetov/admintwin/services/agentdesk"
 	api "github.com/aitmaganbetov/admintwin/services/api-gateway"
 	"github.com/aitmaganbetov/admintwin/services/audit"
 	registry "github.com/aitmaganbetov/admintwin/services/capability-registry"
@@ -38,6 +41,7 @@ import (
 	"github.com/aitmaganbetov/admintwin/services/execution-gateway/sim"
 	"github.com/aitmaganbetov/admintwin/services/execution-gateway/vault"
 	"github.com/aitmaganbetov/admintwin/services/incidents"
+	"github.com/aitmaganbetov/admintwin/services/infra"
 	"github.com/aitmaganbetov/admintwin/services/inventory"
 	"github.com/aitmaganbetov/admintwin/services/policy"
 	"github.com/aitmaganbetov/admintwin/services/telemetry"
@@ -87,13 +91,19 @@ type App struct {
 	Metrics     *metrics.Registry
 	// auditState — результат последней фоновой верификации цепочек.
 	auditMu    sync.Mutex
+	// rescanEvery — период планового повторного обнаружения подключений (0 — выключено).
+	rescanEvery time.Duration
 	auditValid map[string]bool
 	Telemetry  *telemetry.Service
 	Incidents  *incidents.Service
 	Discovery  *discovery.Service
+	Infra      *infra.Service
+	Desk       *agentdesk.Desk
 	Connectors *connectors.Set
-	resolver   *telemetry.InventoryResolver
-	syslogAddr string
+	// pendingScopes — утверждённые scope из dev-фикстур (лабораторный стенд), применяются после сборки discovery.
+	pendingScopes []discovery.Scope
+	resolver      *telemetry.InventoryResolver
+	syslogAddr    string
 	// Orchestrator — прокси к AI-оркестратору (nil, если не настроен).
 	Orchestrator *api.OrchestratorProxy
 	Registry     *registry.Registry
@@ -172,14 +182,38 @@ func (a *App) loadTenantsFromDB(ctx context.Context) error {
 	})
 }
 
+// isLoopbackURL — адрес Vault на этой же машине (127.0.0.0/8, ::1, localhost).
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // checkDevGuards — dev-аутентификация и симулятор не сочетаются с production-конфигурацией.
 func checkDevGuards(cfg Config, getenv func(string) string) error {
 	dev := cfg.DevAuth || cfg.Simulator
 	if !dev {
 		return nil
 	}
-	if cfg.OIDCIssuer != "" || getenv("VAULT_ADDR") != "" {
-		return fmt.Errorf("ADMINTWIN_DEV_AUTH/ADMINTWIN_SIMULATOR cannot be combined with OIDC or Vault: these are development-only features")
+	if cfg.OIDCIssuer != "" {
+		return fmt.Errorf("ADMINTWIN_DEV_AUTH/ADMINTWIN_SIMULATOR cannot be combined with OIDC: these are development-only features")
+	}
+	if getenv("VAULT_ADDR") != "" {
+		// Локальная разработка с постоянным хранением секретов (OpenBao на localhost) — только по явному флагу
+		// и только с dev-аутентификацией; симулятор с настоящим Vault не сочетается никогда.
+		if cfg.Simulator || getenv("ADMINTWIN_ALLOW_DEV_WITH_VAULT") != "true" {
+			return fmt.Errorf("ADMINTWIN_DEV_AUTH/ADMINTWIN_SIMULATOR cannot be combined with Vault: these are development-only features (local development with OpenBao requires ADMINTWIN_ALLOW_DEV_WITH_VAULT=true and no simulator; never set it in production)")
+		}
+		if !isLoopbackURL(getenv("VAULT_ADDR")) {
+			return fmt.Errorf("ADMINTWIN_ALLOW_DEV_WITH_VAULT (local development only) is allowed only with a Vault/OpenBao on localhost (VAULT_ADDR=http://127.0.0.1:...)")
+		}
 	}
 	if cfg.DatabaseURL != "" && getenv("ADMINTWIN_ALLOW_DEV_WITH_DB") != "true" {
 		return fmt.Errorf("development mode with a database requires ADMINTWIN_ALLOW_DEV_WITH_DB=true (never set it in production)")
@@ -277,11 +311,14 @@ func New(cfg Config) (*App, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
+	a.rescanEvery = rescanInterval(getenv("ADMINTWIN_DISCOVERY_INTERVAL"))
 	gw := &gateway.Gateway{Evidence: a.Evidence, Kill: a.Kill}
 
 	// Vault и коннекторы. Без VAULT_ADDR исполнения невозможны (fail closed), чтение и мониторинг работают (§17.2).
 	var creds discovery.CredentialSource = noCredentials{}
 	var broker *vault.Broker
+	var devSecrets *vault.DevStore
+	var secrets infra.SecretStore
 	if getenv("VAULT_ADDR") != "" {
 		vcfg, err := vault.ConfigFromEnv()
 		if err != nil {
@@ -291,23 +328,34 @@ func New(cfg Config) (*App, error) {
 		if broker, err = vault.New(vcfg); err != nil {
 			return nil, fmt.Errorf("vault: %w", err)
 		}
-		creds = broker
+		creds, secrets = broker, broker
+	} else if cfg.DevAuth {
+		// Только dev (checkDevGuards запрещает dev-режим вместе с Vault/OIDC): секреты мастера подключения —
+		// в памяти процесса. Это не Vault: UI показывает предупреждение, секреты теряются при рестарте.
+		devSecrets = vault.NewDevStore()
+		creds, secrets = devSecrets, devSecrets
+		slog.Warn("DEV SECRET STORE: access profiles are kept in process memory (not Vault); never use outside local development")
 	} else if !cfg.Simulator {
 		slog.Warn("VAULT_ADDR is not set: executions are impossible until Vault is configured (read-only mode)")
 	}
-	var dirs, units []string
+	var dirs, units, pkgs []string
 	if rb, ok := cat.Get("linux.logs.rotate_cleanup"); ok {
 		dirs = rb.Parameters["directory"].Enum
 	}
 	if rb, ok := cat.Get("linux.service.restart"); ok {
 		units = rb.Parameters["unit"].Enum
 	}
+	if rb, ok := cat.Get("linux.package.install"); ok {
+		pkgs = rb.Parameters["package"].Enum
+	}
 	a.Connectors = connectors.New(connectors.Config{Inventory: a.Inventory, Credentials: creds, Logger: cfg.Logger,
-		Linux: linux.Options{Sudo: getenv("ADMINTWIN_SSH_SUDO") == "true", LogDirectories: dirs, RestartUnits: units}})
+		Linux: linux.Options{Sudo: getenv("ADMINTWIN_SSH_SUDO") == "true", LogDirectories: dirs, RestartUnits: units, InstallPackages: pkgs}})
 	if !cfg.Simulator {
 		gw.Engines, gw.Facts = a.Connectors.Engines(), a.Connectors.Facts()
 		if broker != nil {
 			gw.Broker = broker
+		} else if devSecrets != nil {
+			gw.Broker = devSecrets // лабораторный стенд: учётка исполнения — из dev-хранилища
 		}
 	}
 	if cfg.Simulator {
@@ -409,6 +457,41 @@ func New(cfg Config) (*App, error) {
 	a.resolver = telemetry.NewInventoryResolver(a.Inventory, a.TenantIDs)
 	a.Discovery = discovery.New(discovery.NewMemoryRepo(), a.Inventory, a.Audit, a.Evidence, creds, discovery.Config{}, a.Connectors.Collectors()...)
 	a.Discovery.OnCMDBChange = a.resolver.Invalidate
+	for _, sc := range a.pendingScopes {
+		if err := a.Discovery.PutScope(sc); err != nil {
+			return nil, fmt.Errorf("fixtures: discovery scope %s: %w", sc.ID, err)
+		}
+	}
+
+	// Рабочие вкладки агентов и «Оборудование и ВМ».
+	var orchClient agentdesk.Orchestrator
+	if cfg.OrchestratorURL != "" {
+		orchClient = &agentdesk.HTTPOrchestrator{BaseURL: cfg.OrchestratorURL, ServiceToken: cfg.ServiceToken}
+	}
+	a.Desk, err = agentdesk.New(agentdesk.Config{AgentsFile: filepath.Join(cfg.Root, "ai", "agents", "mvp-agents.yaml"),
+		ToolsDir: filepath.Join(cfg.Root, "ai", "tools"), Catalog: cat, Inventory: a.Inventory, Tenants: a.Tenant, Audit: a.Audit, Orchestrator: orchClient})
+	if err != nil {
+		return nil, err
+	}
+	a.Infra = infra.New(infra.NewRepo(), a.Inventory, a.Discovery, secrets, a.Connectors.ScanSSHHostKey, a.Audit, a.Desk)
+	a.Infra.ScanCert = a.Connectors.ScanTLSCertificate
+	if a.DB != nil {
+		// Профили доступа (ссылки на секреты Vault), подключения мастера, токены и агенты сбора переживают рестарт.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		store := infra.PGStore{DB: a.DB}
+		items, err := store.LoadAll(ctx)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("infra state: %w", err)
+		}
+		if err := a.Infra.Repo().Attach(store, items); err != nil {
+			return nil, err
+		}
+	}
+	a.Infra.Ingest = a.Telemetry.IngestSamples
+	a.Infra.OnCMDBChange = a.resolver.Invalidate
+	a.Discovery.CredentialAllowed = a.Infra.CredentialAllowed
+	a.Discovery.OnJobDone = a.Infra.OnJobDone
 	a.syslogAddr = cfg.SyslogAddr
 
 	ac := api.AuthConfig{DevHeaders: cfg.DevAuth, ServiceToken: cfg.ServiceToken}
@@ -430,7 +513,7 @@ func New(cfg Config) (*App, error) {
 		Auth: auth, Changes: a.Coordinator, Inventory: a.Inventory, Catalog: cat, Registry: reg, Audit: a.Audit,
 		Evidence: a.Evidence, Kill: a.Kill, Tenants: a.Tenant, Log: cfg.Logger, StartedAt: time.Now(),
 		Version: cfg.Version, Simulator: cfg.Simulator,
-		Modules: []httpapi.Module{a.Tools, a.Telemetry, a.Incidents, a.Discovery},
+		Modules: []httpapi.Module{a.Tools, a.Telemetry, a.Incidents, a.Discovery, a.Desk, a.Infra},
 	}
 	agents, err := api.LoadAgentRegistry(filepath.Join(cfg.Root, "ai", "agents", "mvp-agents.yaml"))
 	if err != nil {
@@ -499,6 +582,17 @@ func (a *App) loadFixtures(path string) error {
 		Tenants      []policy.TenantPolicy  `yaml:"tenants"`
 		Assets       []inventory.Asset      `yaml:"assets"`
 		Dependencies []inventory.Dependency `yaml:"dependencies"`
+		// DiscoveryScopes — утверждённые Scope Documents лабораторного стенда (dev/test).
+		DiscoveryScopes []struct {
+			ID             string   `yaml:"id"`
+			TenantID       string   `yaml:"tenant_id"`
+			Name           string   `yaml:"name"`
+			Ranges         []string `yaml:"ranges"`
+			Methods        []string `yaml:"methods"`
+			CredentialRefs []string `yaml:"credential_refs"`
+			Responsible    string   `yaml:"responsible"`
+			ApprovedBy     string   `yaml:"approved_by"`
+		} `yaml:"discovery_scopes"`
 	}
 	if err := yaml.Unmarshal(raw, &f); err != nil {
 		return err
@@ -515,6 +609,13 @@ func (a *App) loadFixtures(path string) error {
 		if err := a.Inventory.Put(as); err != nil {
 			return err
 		}
+	}
+	now := time.Now().UTC()
+	for _, sc := range f.DiscoveryScopes {
+		a.pendingScopes = append(a.pendingScopes, discovery.Scope{ID: sc.ID, TenantID: sc.TenantID, Name: sc.Name, Ranges: sc.Ranges,
+			Methods: sc.Methods, CredentialRefs: sc.CredentialRefs, Limits: discovery.Limits{MaxSessions: 4, PPS: 50},
+			Responsible: sc.Responsible, ValidUntil: now.Add(180 * 24 * time.Hour), CreatedBy: "fixture", CreatedAt: now,
+			ApprovedBy: sc.ApprovedBy, ApprovedAt: &now, Status: "active"})
 	}
 	existing := map[string]bool{}
 	for t := range a.tenants {
@@ -597,7 +698,8 @@ func b2f(b bool) float64 {
 }
 
 // RunBackground — периодические задачи ядра до отмены ctx:
-// запуск изменений, дождавшихся maintenance window; верификация hash chain и подписанный checkpoint.
+// запуск изменений, дождавшихся maintenance window; верификация hash chain и подписанный checkpoint;
+// плановое повторное обнаружение подключений (ADMINTWIN_DISCOVERY_INTERVAL).
 func (a *App) RunBackground(ctx context.Context, tick, auditEvery time.Duration) {
 	t := time.NewTicker(tick)
 	defer t.Stop()
@@ -605,11 +707,22 @@ func (a *App) RunBackground(ctx context.Context, tick, auditEvery time.Duration)
 	defer au.Stop()
 	ks := time.NewTicker(3 * time.Second)
 	defer ks.Stop()
+	// Плановое повторное обнаружение: тик раз в минуту, запуск — для подключений старше rescanEvery.
+	var rescan <-chan time.Time
+	if a.rescanEvery > 0 && a.Infra != nil {
+		rt := time.NewTicker(time.Minute)
+		defer rt.Stop()
+		rescan = rt.C
+	}
 	a.VerifyAudit()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-rescan:
+			for _, t := range a.TenantIDs() {
+				a.Infra.RescanDue(ctx, t, a.rescanEvery)
+			}
 		case <-t.C:
 			a.Coordinator.Tick()
 		case <-ks.C:
@@ -618,6 +731,23 @@ func (a *App) RunBackground(ctx context.Context, tick, auditEvery time.Duration)
 			a.VerifyAudit()
 		}
 	}
+}
+
+// rescanInterval — ADMINTWIN_DISCOVERY_INTERVAL: длительность Go (15m, 1h); пусто — 15 минут; "0"/"off" —
+// выключено. Меньше 5 минут не допускается (нагрузка на API устройств).
+func rescanInterval(v string) time.Duration {
+	switch strings.TrimSpace(v) {
+	case "":
+		return 15 * time.Minute
+	case "0", "off", "false":
+		return 0
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil || d <= 0 {
+		slog.Warn("invalid ADMINTWIN_DISCOVERY_INTERVAL, using 15m", "value", v)
+		return 15 * time.Minute
+	}
+	return max(d, 5*time.Minute)
 }
 
 // VerifyAudit проверяет цепочки всех tenant и сохраняет подписанные checkpoint'ы.

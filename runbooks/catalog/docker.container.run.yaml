@@ -1,0 +1,49 @@
+# Запуск контейнера из образа реестра: docker run -d --name <name> --restart unless-stopped [-p host:container] <image>.
+# Без переменных окружения и томов (секреты в контейнер этим runbook не передаются).
+id: docker.container.run
+version: 1.0.0
+title: Запуск контейнера из образа
+risk: low
+change_type_default: normal
+scope:
+  - asset_type: linux_host
+  - asset_type: vm
+  - asset_type: docker_host
+modes_allowed: [operator]
+parameters:
+  image:
+    type: string
+    max_length: 255
+    pattern: '^[a-z0-9]+([._-][a-z0-9]+)*(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'
+  name:
+    type: string
+    max_length: 63
+    pattern: '^[a-z0-9][a-z0-9_.-]{0,62}$'
+  ports:
+    type: string
+    required: false
+    max_length: 11
+    pattern: '^[0-9]{1,5}:[0-9]{1,5}$'
+preflight:
+  - check: asset_verified
+  - check: environment_matches_policy
+  - check: legal_hold_absent
+  - check: no_active_investigation
+  - check: unit_active
+    args: {unit: docker.service}
+execute:
+  engine: builtin
+  action: docker_run
+  timeout_s: 600
+post_check:
+  - check: docker_container_running
+rollback: none
+compensation:
+  - action: notify_service_owner
+  - action: attach_execution_log_to_change
+side_effects: [image_pulled_from_registry, container_started, host_port_published]
+rate_limit: 5/hour/asset
+owner: platform-team
+certified_by: [tenant_admin]
+tests:
+  - connectors/linux/install_test.go

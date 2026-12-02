@@ -17,6 +17,7 @@ import (
 type AgentDef struct {
 	ID                   string   `yaml:"id" json:"id"`
 	Name                 string   `yaml:"name" json:"name"`
+	Description          string   `yaml:"description" json:"description,omitempty"`
 	Version              string   `yaml:"version" json:"version"`
 	PromptVersion        string   `yaml:"prompt_version" json:"prompt_version"`
 	Status               string   `yaml:"status" json:"status"`

@@ -21,6 +21,16 @@ export interface ParamField {
   fromInventory: boolean;
   /** Защищённые объекты (preflight not_in_protected_list их отклонит). */
   protectedOptions?: string[];
+  /** Готовые варианты значения (выбор вместо ввода); «Другое…» открывает поле ввода. */
+  presets?: ParamPreset[];
+  /** Варианты взяты из объектов актива, собранных discovery (шаблоны, мосты, хранилища, узлы). */
+  discovered?: boolean;
+}
+
+export interface ParamPreset {
+  value: string;
+  /** Подпись: число с единицей (presetUnit) или само значение. */
+  label: string;
 }
 
 export type ParamValues = Record<string, string | boolean>;
@@ -52,7 +62,19 @@ export function buildParamFields(params: Record<string, RunbookParam> | null | u
     };
     if (p.type === "boolean") return { ...base, control: "checkbox" };
     if (p.type === "integer" || p.type === "number") {
-      return { ...base, control: "number", min: p.minimum ?? undefined, max: p.maximum ?? undefined };
+      const min = p.minimum ?? undefined;
+      const max = p.maximum ?? undefined;
+      return { ...base, control: "number", min, max, presets: numberPresets(name, min, max) };
+    }
+    // Объекты актива, собранные discovery (например, шаблоны и мосты гипервизора), — выбор из списка.
+    if (!p.enum?.length && !base.inventoryKind && asset) {
+      for (const kind of DISCOVERED_KINDS[name] || []) {
+        const objs = (asset.objects?.[kind] || []).filter((o) => !p.pattern || safeTest(p.pattern, o));
+        if (objs.length > 0) return { ...base, control: "select", options: [...objs], discovered: true };
+      }
+    }
+    if (!p.enum?.length && !base.inventoryKind && STRING_PRESETS[name]) {
+      return { ...base, presets: STRING_PRESETS[name]!.filter((v) => !p.pattern || safeTest(p.pattern, v)).map((v) => ({ value: v, label: v })) };
     }
     let options = p.enum && p.enum.length > 0 ? [...p.enum] : undefined;
     let fromInventory = false;
@@ -73,6 +95,147 @@ export function buildParamFields(params: Record<string, RunbookParam> | null | u
     }
     return base;
   });
+}
+
+// --- удобство формы: готовые значения, порядок полей, сеть ---
+
+/** Готовые значения числовых параметров по имени (в пределах min/max схемы). */
+const NUMBER_PRESETS: Record<string, { values: number[]; unit: "cpu" | "mb" | "gb" | "days" }> = {
+  cores: { values: [1, 2, 4, 8, 16, 32], unit: "cpu" },
+  memory_mb: { values: [1024, 2048, 4096, 8192, 16384, 32768, 65536], unit: "mb" },
+  disk_gb: { values: [20, 40, 80, 160, 320, 500, 1000], unit: "gb" },
+  older_than_days: { values: [7, 14, 30, 90], unit: "days" },
+};
+
+/** Подпись готового значения: «4 ГБ» для памяти в МБ и т. п. Единицы — ключи i18n params.unit.*. */
+export function presetUnit(name: string): "cpu" | "mb" | "gb" | "days" | undefined {
+  return NUMBER_PRESETS[name]?.unit;
+}
+
+function numberPresets(name: string, min?: number, max?: number): ParamPreset[] | undefined {
+  const p = NUMBER_PRESETS[name];
+  if (!p) return undefined;
+  const vals = p.values.filter((v) => (min === undefined || v >= min) && (max === undefined || v <= max));
+  return vals.length ? vals.map((v) => ({ value: String(v), label: String(v) })) : undefined;
+}
+
+/** Типовые строковые значения, когда discovery ещё не собрал список (например, мосты Proxmox). */
+const STRING_PRESETS: Record<string, string[]> = {
+  bridge: ["vmbr0", "vmbr1"],
+  ci_user: ["ubuntu", "debian", "admin"],
+};
+
+/** Виды объектов актива, из которых берутся варианты параметра (имя параметра → objects[kind]). */
+const DISCOVERED_KINDS: Record<string, string[]> = {
+  template: ["vm_template", "template"],
+  bridge: ["bridge", "network_bridge"],
+  storage: ["storage"],
+  node: ["node", "pve_node"],
+  iso: ["iso"],
+};
+
+function safeTest(pattern: string, v: string): boolean {
+  try {
+    return new RegExp(pattern, "u").test(v);
+  } catch {
+    return true;
+  }
+}
+
+/** Параметры, порядок которых важен для человека (сначала главное), остальные — по алфавиту. */
+const FIELD_ORDER = ["name", "node", "template", "iso", "os_type", "image", "repo_url", "branch", "package", "unit", "container_id", "directory", "cores", "memory_mb", "disk_gb", "storage", "bridge", "ip", "gateway", "dns", "ci_user", "ssh_public_key", "ci_password_hash", "ports", "start"];
+
+/** Вход в новую ВМ: SSH-ключ или пароль (хэш считает браузер) — один блок «Доступ». */
+export function hasAccessGroup(fields: ParamField[]): boolean {
+  return fields.some((f) => f.name === "ssh_public_key") && fields.some((f) => f.name === "ci_password_hash");
+}
+
+/** Поля, которые форма собирает в блоки «Сеть» и «Доступ», и всегда показывает в основной части. */
+function grouped(fields: ParamField[], name: string): boolean {
+  // Форма создания ВМ: всё на виду, без свёрнутого блока «Дополнительно».
+  const vm = hasNetworkPair(fields) || fields.some((f) => f.name === "iso" || f.name === "template");
+  if (vm && fields.some((f) => f.name === "bridge") && ["ip", "gateway", "dns", "disk_gb", "node", "storage", "template", "iso", "os_type"].includes(name)) return true;
+  return hasAccessGroup(fields) && ["ci_user", "ssh_public_key", "ci_password_hash"].includes(name);
+}
+
+/** Источник ВМ: клон шаблона cloud-init или установка с ISO-образа. */
+export type VMSource = "template" | "iso";
+
+/** Поля, которые имеют смысл только для одного источника ВМ. */
+const SOURCE_ONLY: Record<VMSource, string[]> = {
+  template: ["template", "ci_user", "ssh_public_key", "ci_password_hash", "ip", "gateway", "dns"],
+  iso: ["iso", "os_type"],
+};
+
+/** runbook принимает и template, и iso — форма предлагает выбор источника. */
+export function hasSourceChoice(fields: ParamField[]): boolean {
+  return fields.some((f) => f.name === "template") && fields.some((f) => f.name === "iso");
+}
+
+/**
+ * Поля для выбранного источника: поля другого источника скрываются (и не отправляются),
+ * обязательность — по источнику (шаблон; ISO + размер диска).
+ */
+export function fieldsForSource(fields: ParamField[], source: VMSource): ParamField[] {
+  if (!hasSourceChoice(fields)) return fields;
+  const other = source === "template" ? "iso" : "template";
+  const need = source === "template" ? ["template"] : ["iso", "disk_gb"];
+  return fields
+    .filter((f) => !SOURCE_ONLY[other].includes(f.name))
+    .map((f) => (need.includes(f.name) ? { ...f, required: true } : f));
+}
+
+/** Подпись ISO-образа: «файл.iso (хранилище)». */
+export function isoLabel(volid: string): string {
+  const m = /^([^:]+):iso\/(.+)$/.exec(volid);
+  return m ? `${m[2]} (${m[1]})` : volid;
+}
+
+/** Пара ip/gateway с ip = dhcp | IPv4/префикс — показывается одним блоком «Сеть». */
+export function hasNetworkPair(fields: ParamField[]): boolean {
+  const ip = fields.find((f) => f.name === "ip");
+  return !!ip && fields.some((f) => f.name === "gateway") && (ip.pattern || "").includes("dhcp");
+}
+
+/**
+ * Делит поля на основные и дополнительные: обязательные, сеть и параметры с готовыми вариантами — основные;
+ * необязательные без значения по умолчанию — в свёрнутый блок «Дополнительно».
+ */
+export function arrangeFields(fields: ParamField[]): { main: ParamField[]; advanced: ParamField[] } {
+  const rank = (f: ParamField) => {
+    const i = FIELD_ORDER.indexOf(f.name);
+    return i < 0 ? FIELD_ORDER.length : i;
+  };
+  const sorted = [...fields].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const net = hasNetworkPair(fields);
+  const main: ParamField[] = [];
+  const advanced: ParamField[] = [];
+  for (const f of sorted) {
+    const important = f.required || f.control === "checkbox" || grouped(fields, f.name) || (net && f.name === "ip") || f.defaultValue !== undefined;
+    (important ? main : advanced).push(f);
+  }
+  // Без обязательных полей нет смысла прятать всё: короткий список показывается целиком.
+  if (main.length === 0 || advanced.length === 1) return { main: [...main, ...advanced], advanced: [] };
+  return { main, advanced };
+}
+
+/** Разбор значения ip пары «Сеть»: dhcp или адрес/префикс. */
+export function parseIp(v: string): { mode: "dhcp" | "static"; address: string; prefix: string } {
+  const s = v.trim();
+  if (s === "" || s === "dhcp") return { mode: "dhcp", address: "", prefix: "24" };
+  const [address = "", prefix = "24"] = s.split("/");
+  return { mode: "static", address, prefix };
+}
+
+/** Предлагаемый шлюз: первый адрес подсети /24 (a.b.c.1). */
+export function suggestGateway(address: string): string {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/.exec(address.trim());
+  return m ? `${m[1]}.${m[2]}.${m[3]}.1` : "";
+}
+
+/** Список DNS-серверов: запятые и лишние пробелы → один пробел. */
+export function normalizeDns(v: string): string {
+  return v.split(/[\s,;]+/).filter(Boolean).join(" ");
 }
 
 /** Начальные значения формы (default из схемы или пусто). */
@@ -97,6 +260,14 @@ export interface ParamError {
 /** Клиентская проверка (подсказка до отправки). */
 export function validateParamValues(fields: ParamField[], values: ParamValues): Record<string, ParamError> {
   const errs: Record<string, ParamError> = {};
+  // Статический адрес пары «Сеть» требует шлюз (сервер проверит и совпадение подсети).
+  if (hasNetworkPair(fields)) {
+    const ip = typeof values.ip === "string" ? values.ip.trim() : "";
+    const gw = typeof values.gateway === "string" ? values.gateway.trim() : "";
+    if (ip !== "" && ip !== "dhcp" && gw === "") errs.gateway = { code: "required" };
+  }
+  // DNS вводят через пробел или запятую — нормализует normalizeDns до проверки.
+  if (typeof values.dns === "string" && values.dns.trim() !== "") values = { ...values, dns: normalizeDns(values.dns) };
   for (const f of fields) {
     const raw = values[f.name];
     if (f.control === "checkbox") continue;
@@ -149,8 +320,9 @@ export function coerceParamValues(fields: ParamField[], values: ParamValues): Re
       out[f.name] = raw === true;
       continue;
     }
-    const s = typeof raw === "string" ? raw.trim() : "";
+    let s = typeof raw === "string" ? raw.trim() : "";
     if (s === "") continue;
+    if (f.name === "dns") s = normalizeDns(s);
     if (f.control === "number") {
       const n = Number(s);
       out[f.name] = Number.isFinite(n) ? n : s;

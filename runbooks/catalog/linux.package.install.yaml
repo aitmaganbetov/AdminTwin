@@ -1,0 +1,39 @@
+# Установка пакета из allowlist (apt, Ubuntu/Debian). Агент только предлагает; исполнение — после согласования.
+# Allowlist совпадает с connectors/linux DefaultInstallPackages; коннектор сверяет пакет повторно.
+id: linux.package.install
+version: 1.0.0
+title: Установка пакета из разрешённого списка
+risk: low
+change_type_default: normal
+scope:
+  - asset_type: linux_host
+  - asset_type: vm
+modes_allowed: [operator]
+parameters:
+  package:
+    type: string
+    enum: [nginx, git, curl, wget, htop, unzip, certbot, python3-certbot-nginx, fail2ban, ufw, rsync, jq]
+preflight:
+  - check: asset_verified
+  - check: environment_matches_policy
+  - check: legal_hold_absent
+  - check: no_active_investigation
+  - check: disk_usage_below
+    args: {percent: 90}
+execute:
+  engine: builtin
+  action: apt_install          # apt-get update; apt-get -y install --no-install-recommends <package>
+  timeout_s: 900
+  supports_dry_run: true       # dry-run: apt-get -s install (без изменений)
+post_check:
+  - check: package_installed
+rollback: none
+compensation:
+  - action: notify_service_owner
+  - action: attach_execution_log_to_change
+side_effects: [package_and_dependencies_installed, package_services_may_start]
+rate_limit: 5/hour/asset
+owner: platform-team
+certified_by: [tenant_admin]
+tests:
+  - connectors/linux/install_test.go

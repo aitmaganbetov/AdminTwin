@@ -13,10 +13,11 @@
 | Часть | Где | Модули ТЗ |
 |---|---|---|
 | Ядро (Go, один бинарник) | `cmd/admintwin-core`, `services/*`, `pkg/*` | M04 CMDB, M06 инциденты, M07 приём RCA, M09 Gateway, M10 IAM/Policy/Approval, M20 изоляция, M24 meta-monitoring, M25 реестры, M26 контроли (мин.), M27 Change |
-| Коннекторы и Vault | `connectors/*`, `services/execution-gateway/vault` | Linux/SSH, Docker API, FortiGate (read-only), PostgreSQL (read-only) — §14 MVP |
+| Коннекторы и Vault | `connectors/*`, `services/execution-gateway/vault` | Linux/SSH, Docker API, FortiGate (read-only), PostgreSQL (read-only) — §14 MVP; SNMPv3 (read-only, Huawei и др.) |
 | Телеметрия и discovery | `services/telemetry`, `services/discovery` | M03, M05: метрики, события, syslog, VictoriaMetrics/Loki, scope documents |
 | AI-оркестратор (Python) | `ai/` | M01 Commander, M02 агенты, M08 ChatOps (SSE), M21 провайдеры Claude/OpenAI/Local, M22 evals |
 | Web UI (Next.js) | `apps/web` | §16: Command Center, инциденты, ChatOps, изменения и согласования, CMDB, топология, аудит, ru/kk/en |
+| Оборудование и ВМ, вкладки агентов | `services/infra`, `services/agentdesk`, `connectors/hypervisor`, `cmd/admintwin-collector`, `cmd/admintwin-lab` | мастер подключения (учётки — сразу в Vault), реестр серверов/гипервизоров/ВМ/сетевых устройств, регистрация агентов сбора, рабочая вкладка каждого ИИ-агента |
 | Хранилище | `db/migrations` | PostgreSQL 16, RLS (ENABLE+FORCE) на всех tenant-таблицах |
 | Развёртывание | `infra/docker`, `infra/kubernetes` | Docker Compose (small), Kubernetes HA (kustomize) |
 
@@ -36,6 +37,42 @@ cd apps/web && npm ci && npm run dev       # UI :3000, DEV-вход
 Для связки ядра с оркестратором запустите ядро с тем же `ADMINTWIN_SERVICE_TOKEN` и
 `ADMINTWIN_ORCHESTRATOR_URL=http://127.0.0.1:8090`. Полный стек в контейнерах: `infra/docker/docker-compose.yml`
 (см. `.env.example`). Production: OIDC, Vault, ключи LLM — [эксплуатация](docs/operations/README.md).
+
+**Постоянное хранение на Windows без Docker** (данные и секреты переживают перезапуски ядра):
+`infra/dev/local-stack.ps1 start` поднимает портативные PostgreSQL 16 (`127.0.0.1:5432`) и OpenBao
+(`https://127.0.0.1:8200`, Raft, самоподписанный TLS) из `%LOCALAPPDATA%\AdminTwin\tools`, при первом запуске
+инициализирует их и пишет переменные ядра в `%LOCALAPPDATA%\AdminTwin\secrets\core.env` (папка доступна только
+текущему пользователю). Ядро запускается с этими переменными и `ADMINTWIN_DEV_AUTH=true`, без симулятора:
+`ADMINTWIN_ALLOW_DEV_WITH_VAULT=true` разрешает dev-вход вместе с OpenBao **только на localhost** — никогда в production.
+Профили доступа, подключения мастера, агенты сбора (миграция `0006_infra_state`), CMDB, изменения и аудит — в
+PostgreSQL; пароли и токены — в OpenBao (KV v2 `kv/`, токен ядра с политикой `admintwin-core`).
+
+## Оборудование и ВМ, рабочие вкладки ИИ-агентов
+
+- **Инфраструктура → Оборудование и ВМ** (`/infrastructure`) — реестр физических серверов, гипервизоров, ВМ и сетевых
+  устройств: адрес, источник обнаружения, состояние связи, последняя успешная проверка; поиск и фильтры. Карточка
+  (`/infrastructure/<id>`) показывает для ВМ доступ через гипервизор и доступ в гостевую ОС, для гипервизора — его ВМ.
+- **Добавить подключение** (`/infrastructure/connect`) — тип объекта → способ → параметры → проверка связи → предварительный
+  список → подтверждение. Секреты профиля доступа уходят в Vault/OpenBao, в базе — ссылка. Ошибки связи различаются:
+  сеть, аутентификация, недостаточно прав, ключ хоста, TLS. Повторное обнаружение обновляет записи без дублей.
+- **ИИ-агенты** (`/agents/<id>`, например `/agents/linux-admin?asset=<id>`) — вкладка каждого агента реестра: назначение,
+  доступные объекты и операции (вычисляются на backend по правам, области агента и коннектору), чат, активные задачи
+  и история. Изменения агент только предлагает: Change → Policy → Approval → Secure Execution Gateway → Audit.
+
+Коннекторы этой сборки: SSH (Linux), Proxmox VE API, FortiGate REST API, SNMPv3 (сетевое оборудование Huawei и др.,
+только чтение, USM authPriv), PostgreSQL, Docker Engine API, агент сбора (предварительная версия). VMware, Hyper-V и WinRM
+мастер показывает недоступными. Как проверены — в
+[матрице совместимости](docs/compatibility.md).
+
+Лабораторный стенд без оборудования (эмуляторы SSH-хостов и Proxmox VE на 127.0.0.2–4, коммутатор Huawei по SNMPv3 на
+127.0.0.5:161/udp или :1161, фиктивные учётки в `.lab/lab.json`):
+
+```bash
+go build -o bin/ ./cmd/...                 # admintwin-core, admintwin-lab, admintwin-collector
+./bin/admintwin-lab --out .lab             # стенд
+ADMINTWIN_DEV_AUTH=true ADMINTWIN_FIXTURES=infra/dev/fixtures.yaml ADMINTWIN_ADDR=127.0.0.1:8080   ADMINTWIN_SERVICE_TOKEN=dev-token-0123456789abcdef0123456789 ADMINTWIN_ORCHESTRATOR_URL=http://127.0.0.1:8090   ./bin/admintwin-core                      # без ADMINTWIN_SIMULATOR — реальные коннекторы
+node apps/web/scripts/infra-e2e.cjs        # сквозные сценарии через UI (нужен пакет playwright)
+```
 
 ## Проверка
 
@@ -84,8 +121,10 @@ CI (`.github/workflows/ci.yml`) запускает всё перечисленн
 
 - В PostgreSQL хранятся ядро (CMDB, изменения, аудит, evidence, контроли, kill switch) и инциденты; события,
   discovery и состояние оркестратора (задачи, кейсы) — пока в памяти.
+- Профили доступа (метаданные; секреты — в Vault), подключения мастера и реестр агентов сбора пока хранятся в памяти
+  ядра, как задания discovery; объекты CMDB, их источники и состояние связи — в PostgreSQL.
 - Evidence хранится в PostgreSQL; адаптер MinIO Object Lock (WORM) — следующий шаг.
 - Policy Engine встроенный (Go); адаптер OPA/Cedar — ADR-003.
 - Docker-образы не собирались в среде разработки (нет Docker daemon); раскладка файлов образа ядра проверена запуском.
-- Подписочные каналы Claude/Codex заблокированы до заключения юриста (ADR-007).
+- Подписочные каналы Claude/Codex реализованы (`ai/config/model-profiles.subscription.example.yaml`), но выключены feature flag `ADMINTWIN_AI_SUBSCRIPTION_ENABLED` до заключения юриста (ADR-007).
 - Модули P1a/P1b/P2 (Security Ops, DevOps, Backup/DR, Time Machine, Simulation и др.) — вне MVP.

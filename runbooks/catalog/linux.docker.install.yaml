@@ -1,0 +1,39 @@
+# Установка Docker Engine и плагина compose из репозитория дистрибутива (docker.io, docker-compose-v2),
+# включение docker.service. Docker добавляет правила iptables, поэтому риск средний: maintenance window.
+id: linux.docker.install
+version: 1.0.0
+title: Установка Docker
+risk: medium
+change_type_default: normal
+scope:
+  - asset_type: linux_host
+  - asset_type: vm
+modes_allowed: [operator]
+parameters: {}
+preflight:
+  - check: asset_verified
+  - check: environment_matches_policy
+  - check: legal_hold_absent
+  - check: no_active_investigation
+  - check: maintenance_window_ok
+  - check: disk_usage_below
+    args: {percent: 85}
+execute:
+  engine: builtin
+  action: docker_install       # apt-get install docker.io docker-compose-v2; systemctl enable --now docker.service
+  timeout_s: 1200
+post_check:
+  - check: package_installed
+    args: {package: docker.io}
+  - check: unit_active
+    args: {unit: docker.service}
+rollback: none
+compensation:
+  - action: notify_service_owner
+  - action: attach_execution_log_to_change
+side_effects: [docker_engine_installed, iptables_rules_added_by_docker, docker_group_created]
+rate_limit: 2/day/asset
+owner: platform-team
+certified_by: [tenant_admin]
+tests:
+  - connectors/linux/install_test.go

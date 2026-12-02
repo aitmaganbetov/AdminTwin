@@ -27,7 +27,8 @@
       },
       "metric": {
         "type": "string",
-        "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]{0,199}$"
+        "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]{0,199}$",
+        "description": "Точное имя собираемой метрики (другие имена вернут пустой ряд). Linux: node_cpu_usage_percent, node_memory_used_percent, node_disk_used_percent (label mount), node_load1 (только агент сбора), node_status. Docker: container_up, container_running, container_restarts_total. PostgreSQL: pg_connections_total, pg_connections_max, pg_replication_lag_bytes. Сетевые устройства (SNMPv3): net_device_uptime_seconds, net_cpu_usage_percent, net_memory_used_percent, net_interface_oper_up, net_interface_admin_up, net_interface_speed_mbps, net_interface_in_octets_total, net_interface_out_octets_total, net_interface_in_errors_total, net_interface_out_errors_total, net_interface_in_discards_total, net_interface_out_discards_total (labels interface, if_index)."
       },
       "window": {
         "type": "string",

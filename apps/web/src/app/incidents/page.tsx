@@ -58,8 +58,30 @@ export default function IncidentsPage() {
             ))}
           </select>
         </div>
+        {status || severity ? (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              setStatus("");
+              setSeverity("");
+            }}
+          >
+            {t("common.resetFilters")}
+          </button>
+        ) : null}
       </div>
-      <DataState res={res} moduleName={t("nav.incidents")} isEmpty={(d) => (d.items || []).length === 0} emptyText={t("incidents.empty")}>
+      <DataState
+        res={res}
+        moduleName={t("nav.incidents")}
+        isEmpty={(d) => (d.items || []).length === 0}
+        emptyText={t("incidents.empty")}
+        filtered={!!status || !!severity}
+        onReset={() => {
+          setStatus("");
+          setSeverity("");
+        }}
+      >
         {(d) => (
           <TableWrap label={t("nav.incidents")}>
             <table data-testid="incidents-table">

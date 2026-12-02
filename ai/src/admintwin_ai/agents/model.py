@@ -75,6 +75,8 @@ class AgentDefinition(BaseModel):
 
     id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,62}$")
     name: str
+    #: Назначение агента для рабочей вкладки UI (не попадает в промпт).
+    description: str = Field(default="", max_length=1000)
     tenant_id: str | None = None  # None — платформенный шаблон, доступный всем tenants
     version: str = Field(pattern=r"^\d+\.\d+\.\d+$")
     prompt_version: str

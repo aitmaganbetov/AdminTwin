@@ -176,7 +176,7 @@ var (
 
 	// Запрещённые движки исполнения: произвольный shell недопустим (§11.2 п.7, §11.6).
 	forbiddenEngines = []string{"shell", "bash", "sh", "powershell_raw", "cmd", "eval"}
-	knownEngines     = []string{"docker_api", "ssh_argv", "builtin"}
+	knownEngines     = []string{"docker_api", "ssh_argv", "builtin", "proxmox_api"}
 
 	// Общие preflight-проверки (Приложение C.0).
 	mandatoryPreflight = []string{"legal_hold_absent", "asset_verified", "environment_matches_policy"}

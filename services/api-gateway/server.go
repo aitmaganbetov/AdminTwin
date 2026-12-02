@@ -248,13 +248,34 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// visibleAssets — активы tenant, видимые субъекту (область Engineer/Operator, §2.2 «✓ scope»).
+// Машинные субъекты (агенты, сервисы) этими маршрутами видят tenant целиком, как и раньше: агенты
+// дополнительно ограничены tool scope в Tool Service.
+func (s *Server) visible(a identity.Actor, as *inventory.Asset) bool {
+	if a.Kind != identity.KindUser {
+		return as != nil && as.TenantID == a.TenantID
+	}
+	return inventory.VisibleTo(a, as)
+}
+
+func (s *Server) visibleAssets(a identity.Actor) []inventory.Asset {
+	out := []inventory.Asset{}
+	for _, as := range s.Inventory.List(a.TenantID) {
+		if s.visible(a, &as) {
+			out = append(out, as)
+		}
+	}
+	return out
+}
+
 func (s *Server) listAssets(w http.ResponseWriter, _ *http.Request, a identity.Actor) {
-	writeJSON(w, 200, map[string]any{"items": s.Inventory.List(a.TenantID)})
+	writeJSON(w, 200, map[string]any{"items": s.visibleAssets(a)})
 }
 
 func (s *Server) getAsset(w http.ResponseWriter, r *http.Request, a identity.Actor) {
 	as, ok := s.Inventory.Get(a.TenantID, r.PathValue("id"))
-	if !ok {
+	if !ok || !s.visible(a, as) {
+		// Чужой или вне области — неотличим от отсутствующего.
 		s.fail(w, r, problem.New(problem.NotFound, "asset not found"))
 		return
 	}
@@ -262,6 +283,10 @@ func (s *Server) getAsset(w http.ResponseWriter, r *http.Request, a identity.Act
 }
 
 func (s *Server) blastRadius(w http.ResponseWriter, r *http.Request, a identity.Actor) {
+	if as, ok := s.Inventory.Get(a.TenantID, r.PathValue("id")); !ok || !s.visible(a, as) {
+		s.fail(w, r, problem.New(problem.NotFound, "asset not found"))
+		return
+	}
 	br, err := s.Inventory.BlastRadius(a.TenantID, r.PathValue("id"), 5)
 	if err != nil {
 		s.fail(w, r, problem.New(problem.NotFound, "asset not found"))
@@ -271,7 +296,18 @@ func (s *Server) blastRadius(w http.ResponseWriter, r *http.Request, a identity.
 }
 
 func (s *Server) topology(w http.ResponseWriter, _ *http.Request, a identity.Actor) {
-	writeJSON(w, 200, map[string]any{"nodes": s.Inventory.List(a.TenantID), "edges": s.Inventory.Dependencies(a.TenantID)})
+	nodes := s.visibleAssets(a)
+	ids := map[string]bool{}
+	for _, n := range nodes {
+		ids[n.ID] = true
+	}
+	edges := []inventory.Dependency{}
+	for _, d := range s.Inventory.Dependencies(a.TenantID) {
+		if ids[d.Source] && ids[d.Target] {
+			edges = append(edges, d)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"nodes": nodes, "edges": edges})
 }
 
 func (s *Server) listRunbooks(w http.ResponseWriter, _ *http.Request, _ identity.Actor) {

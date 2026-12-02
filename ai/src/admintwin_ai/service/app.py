@@ -29,6 +29,14 @@ from admintwin_ai.contracts.task_state import TaskState
 from admintwin_ai.orchestrator.cases import RcaCase
 from admintwin_ai.orchestrator.tasks import EventLog, TaskNotFoundError, TaskRejectedError
 from admintwin_ai.service.runtime import Runtime
+from admintwin_ai.service.subscriptions import (
+    KINDS,
+    ConnectRequest,
+    LoginCodeRequest,
+    LoginStartRequest,
+    SubscriptionError,
+    SubscriptionKind,
+)
 from admintwin_ai.tools.http_backend import SERVICE_TOKEN_HEADER
 
 log = logging.getLogger("admintwin.api")
@@ -108,8 +116,10 @@ class Hints(BaseModel):
 class TaskCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["rca", "chat", "diagnose"]
+    kind: Literal["rca", "chat", "diagnose", "agent"]
     tenant_id: str = Field(pattern=_UUID)
+    #: kind=agent — агент из реестра, которому адресована задача (вкладка агента)
+    agent_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,62}$")
     incident_id: str | None = Field(default=None, min_length=1, max_length=128)
     objective: str = Field(default="", max_length=4000)
     scope: Scope = Field(default_factory=Scope)
@@ -230,7 +240,19 @@ def create_app(runtime: Runtime) -> FastAPI:
         tenant = tenant_for(request, body.tenant_id)
         requested_by = body.requested_by or request.headers.get("X-AdminTwin-Actor")
         try:
-            if body.kind == "chat":
+            if body.kind == "agent":
+                agent = orch.agents.get(body.agent_id) if body.agent_id and \
+                    body.agent_id in orch.agents else None
+                if agent is None or not agent.is_active:
+                    raise ProblemError(422, "invalid-params", "agent_id: unknown or inactive agent")
+                hints = body.context.model_dump(exclude_none=True) if body.context else {}
+                task = manager.create(
+                    tenant_id=tenant, kind="agent", objective=body.objective,
+                    incident_id=body.incident_id, asset_ids=body.scope.asset_ids,
+                    requested_by=requested_by,
+                    context={"hints": hints, "target_agent": agent.id})
+                manager.start(task)
+            elif body.kind == "chat":
                 session = orch.create_session(tenant, body.incident_id)
                 task = orch.session_message(session, body.objective or "Сводка по инциденту",
                                             requested_by=requested_by)
@@ -248,9 +270,19 @@ def create_app(runtime: Runtime) -> FastAPI:
                 **({"session_id": task.session_id} if task.session_id else {})}
 
     @app.get("/v1/tasks")
-    async def list_tasks(request: Request, tenant_id: str | None = None) -> dict[str, Any]:
+    async def list_tasks(request: Request, tenant_id: str | None = None,
+                         agent_id: str | None = None,
+                         asset_id: str | None = None) -> dict[str, Any]:
         tenant = tenant_for(request, tenant_id)
-        items = [manager.view(t).model_dump() for t in manager.list_tasks(tenant)]
+        tasks = manager.list_tasks(tenant)
+        if agent_id:
+            # вкладка агента: задачи, адресованные ему; у Commander — также общие rca/diagnose
+            tasks = [t for t in tasks if t.context.get("target_agent") == agent_id or (
+                agent_id == "ai-commander" and t.kind in ("rca", "diagnose")
+                and not t.context.get("target_agent"))]
+        if asset_id:
+            tasks = [t for t in tasks if asset_id in t.asset_ids]
+        items = [manager.view(t).model_dump() for t in tasks]
         items.sort(key=lambda v: v["created_at"], reverse=True)
         return {"items": items}
 
@@ -358,6 +390,145 @@ def create_app(runtime: Runtime) -> FastAPI:
             raise ProblemError(404, "not-found", "no RCA case for this incident")
         return {"incident_id": case.incident_id, "cause": case.cause,
                 "confirmed": case.confirmed}
+
+    # --- подписки AI-провайдеров, подключаемые из панели (§6.2 b, §6.7) -------------------------
+
+    subs = runtime.subscriptions
+
+    def sub_admin(request: Request) -> bool:
+        roles = {r.strip() for r in request.headers.get("X-AdminTwin-Roles", "").split(",")}
+        return request.headers.get("X-AdminTwin-Actor-Kind") == "user" and bool(
+            roles & {"tenant_admin", "platform_super_admin"})
+
+    def sub_tenant(request: Request, *, write: bool) -> str:
+        tenant = header_tenant(request)
+        if not tenant:
+            raise ProblemError(400, "bad-request", "X-AdminTwin-Tenant is required")
+        if write and not sub_admin(request):
+            raise ProblemError(403, "forbidden", "only Tenant Admin can manage AI subscriptions")
+        return tenant
+
+    def sub_kind(kind: str) -> SubscriptionKind:
+        if kind not in KINDS:
+            raise ProblemError(404, "not-found", "unknown subscription kind")
+        return kind
+
+    async def sub_call(fn: Callable[[], Any]) -> Any:
+        try:
+            return await asyncio.get_running_loop().run_in_executor(orch.executor, fn)
+        except SubscriptionError as exc:
+            raise ProblemError(exc.status, exc.code, exc.detail) from None
+
+    @app.get("/v1/ai/subscriptions")
+    async def list_subscriptions(request: Request) -> dict[str, Any]:
+        tenant = sub_tenant(request, write=False)
+        doc: dict[str, Any] = await sub_call(lambda: subs.list(tenant))
+        if not sub_admin(request):  # ссылка входа — только для Tenant Admin, начавшего вход
+            for item in doc["items"]:
+                if item.get("login"):
+                    item["login"] = {**item["login"], "url": None, "user_code": None}
+        return doc
+
+    @app.put("/v1/ai/subscriptions/{kind}")
+    async def connect_subscription(kind: str, body: ConnectRequest,
+                                   request: Request) -> dict[str, Any]:
+        tenant, k = sub_tenant(request, write=True), sub_kind(kind)
+        result: dict[str, Any] = await sub_call(
+            lambda: subs.connect(tenant, k, body, actor(request)))
+        return result
+
+    @app.post("/v1/ai/subscriptions/{kind}/test")
+    async def test_subscription(kind: str, request: Request) -> dict[str, Any]:
+        tenant, k = sub_tenant(request, write=True), sub_kind(kind)
+        res = await sub_call(lambda: subs.test(tenant, k))
+        return {"kind": k, **res.model_dump()}
+
+    # Вход в подписку штатным CLI на стороне оркестратора (без терминала у админа).
+    @app.post("/v1/ai/subscriptions/{kind}/login")
+    async def start_subscription_login(kind: str, body: LoginStartRequest,
+                                       request: Request) -> dict[str, Any]:
+        tenant, k = sub_tenant(request, write=True), sub_kind(kind)
+        state = await sub_call(lambda: subs.start_login(tenant, k, body, actor(request)))
+        return dict(state.model_dump())
+
+    @app.get("/v1/ai/subscriptions/{kind}/login")
+    async def subscription_login_status(kind: str, request: Request) -> dict[str, Any]:
+        tenant, k = sub_tenant(request, write=True), sub_kind(kind)
+        state = await sub_call(lambda: subs.login_status(tenant, k))
+        return dict(state.model_dump())
+
+    @app.post("/v1/ai/subscriptions/{kind}/login/code")
+    async def submit_subscription_login_code(kind: str, body: LoginCodeRequest,
+                                             request: Request) -> dict[str, Any]:
+        tenant, k = sub_tenant(request, write=True), sub_kind(kind)
+        state = await sub_call(lambda: subs.submit_login_code(tenant, k, body))
+        return dict(state.model_dump())
+
+    @app.delete("/v1/ai/subscriptions/{kind}/login")
+    async def cancel_subscription_login(kind: str, request: Request) -> dict[str, Any]:
+        tenant, k = sub_tenant(request, write=True), sub_kind(kind)
+        await sub_call(lambda: subs.cancel_login(tenant, k))
+        result: dict[str, Any] = await sub_call(lambda: subs.list(tenant))
+        return result
+
+    @app.delete("/v1/ai/subscriptions/{kind}")
+    async def disconnect_subscription(kind: str, request: Request) -> dict[str, Any]:
+        tenant, k = sub_tenant(request, write=True), sub_kind(kind)
+        result: dict[str, Any] = await sub_call(
+            lambda: subs.disconnect(tenant, k, actor(request)))
+        return result
+
+    # --- провайдеры, профили и расход для панели «AI-провайдеры и бюджеты» -----------------------
+
+    def tenant_states(tenant: str) -> list[dict[str, Any]]:
+        # Профили подписки других tenants не показываются (§6.8): только свои и общие.
+        return [p for p in runtime.provider_states()
+                if p.get("owner_tenant_id") in (None, tenant)]
+
+    @app.get("/v1/ai/providers")
+    async def list_providers(request: Request) -> dict[str, Any]:
+        tenant = sub_tenant(request, write=False)
+        by_provider: dict[str, dict[str, Any]] = {}
+        for p in tenant_states(tenant):
+            item = by_provider.setdefault(p["provider"], {
+                "id": p["provider"], "kind": p["kind"], "mode": p["mode"],
+                "external": p["external"], "profiles": [], "status": "ok"})
+            item["profiles"].append(p["profile"])
+            if not p["enabled"]:
+                item["status"] = "disabled"
+            elif p["circuit"] == "open" and item["status"] == "ok":
+                item["status"] = "circuit_open"
+                item["last_error"] = p.get("last_error")
+            if p.get("subscription_limit"):
+                item["subscription_limit"] = p["subscription_limit"]
+        return {"items": list(by_provider.values()),
+                "offline_fake": runtime.settings.offline_fake}
+
+    @app.get("/v1/ai/model-profiles")
+    async def list_model_profiles(request: Request) -> dict[str, Any]:
+        tenant = sub_tenant(request, write=False)
+        items = []
+        for p in tenant_states(tenant):
+            caps = runtime.profiles.effective_capabilities(p["profile"])
+            items.append({"id": p["profile"], "provider": p["provider"], "model": p["model"],
+                          "mode": p["mode"], "circuit": p["circuit"],
+                          "capabilities": [k for k, v in caps.model_dump().items()
+                                           if v is True]})
+        return {"items": items}
+
+    @app.get("/v1/ai/usage")
+    async def ai_usage(request: Request) -> dict[str, Any]:
+        tenant = sub_tenant(request, write=False)
+        rows: dict[str, dict[str, Any]] = {}
+        tokens = 0
+        for t in manager.list_tasks(tenant):
+            tokens += t.tokens
+            for provider, cost in t.cost_by_provider.items():
+                row = rows.setdefault(provider, {"provider": provider, "cost_usd": 0.0,
+                                                 "tasks": 0})
+                row["cost_usd"] = round(row["cost_usd"] + cost, 8)
+                row["tasks"] += 1
+        return {"items": list(rows.values()), "tokens": tokens, "budgets": []}
 
     # --- здоровье ---------------------------------------------------------------------------------
 

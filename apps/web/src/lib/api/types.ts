@@ -629,6 +629,8 @@ export interface StreamEvent {
 
 export interface AiProvider {
   id?: string;
+  profiles?: string[];
+  last_error?: string | null;
   name?: string;
   kind?: string;
   mode?: string;

@@ -10,6 +10,7 @@
 | `connectors/linux` | `ssh` | движки `ssh_argv` (`systemctl restart`) и `builtin` (`logs_rotate_cleanup`), факты, `linux.service.status`, `linux.disk.usage`, discovery, `node_*` |
 | `connectors/db` | `postgres` | `postgres.activity`, discovery, `pg_connections_total/max`, `pg_replication_lag_bytes` |
 | `connectors/network` | `fortigate_api` | `fortigate.policy.status`, discovery (read-only, только GET) |
+| `connectors/snmp` | `snmpv3` | discovery и проверка связи (system, IF-MIB, ENTITY-MIB; read-only, только GET/GETNEXT/GETBULK, USM authPriv), `net_interface_*`, `net_device_uptime_seconds`, `net_cpu_usage_percent`/`net_memory_used_percent` (Huawei); эмулятор агента — `connectors/snmp/snmplab` |
 | `connectors` (композит) | — | `Set`: выбор коннектора по методу, `gateway.Facts`, движки, read tools, сборщики, опрос метрик |
 | `services/execution-gateway/vault` | — | `gateway.CredentialBroker` и `discovery.CredentialSource` поверх Vault/OpenBao |
 
@@ -146,6 +147,31 @@ HTTP-проверка здоровья — `Config.HealthTimeout` (5 с).
   X bytes (Y% of filesystem M)»; настоящий прогон — тот же `find` с `-delete` (удаляется ровно то, что вошло в отчёт).
   Для `/var/lib/docker/containers` активные `*-json.log` исключены. Ротация (`logrotate`) не выполняется — только
   очистка старых ротированных файлов. Требуется GNU findutils (`-printf`).
+- **Установка и развёртывание** (движок `builtin`, `connectors/linux/install.go`; только через Gateway после
+  согласования, агенты лишь предлагают runbook):
+  - `apt_install` (`linux.package.install`): `apt-get -q update`; `apt-get -q -y -o Dpkg::Options::=--force-confdef
+    -o Dpkg::Options::=--force-confold install --no-install-recommends <пакет>` — пакет из `Options.InstallPackages`
+    (enum runbook); dry-run — `apt-get -s -q install …`;
+  - `apt_upgrade` (`linux.packages.upgrade`): `apt-get update` + `apt-get -y … upgrade` (не dist-upgrade);
+    dry-run — `apt-get -s -q upgrade` со счётчиком `Inst`;
+  - `docker_install` (`linux.docker.install`): установка `docker.io docker-compose-v2` из репозитория
+    дистрибутива и `systemctl enable --now docker.service` (Ubuntu 22.04+/Debian с пакетом docker-compose-v2);
+  - `docker_run` (`docker.container.run`): `docker run -d --name <name> --restart unless-stopped [-p host:container] <image>`
+    — без томов, переменных окружения, `--privileged` и прочих флагов;
+  - `project_deploy` (`app.project.deploy`): `mkdir -p /opt/admintwin/projects`; `git clone --depth 1 --branch <b> --
+    <https-url> /opt/admintwin/projects/<name>` (или, если клон того же репозитория уже есть, `git fetch` + `reset
+    --hard FETCH_HEAD`; другой репозиторий под тем же именем — отказ); затем `docker compose -f <dir>/<compose.yaml|
+    compose.yml|docker-compose.yaml|docker-compose.yml> -p <name> up -d --build --remove-orphans`. URL — только https
+    без userinfo/query (приватные репозитории с токеном не поддерживаются).
+  - Каждый шаг — отдельный exec; итоговый argv сверяется с шаблонами `installTemplate`; в отчёт исполнения попадают
+    команды, коды возврата и хвост вывода (до 6 КиБ на шаг).
+  - Права: учётке исполнения нужен root или `Sudo=true` с точными правилами sudoers, например
+    `admintwin ALL=(root) NOPASSWD: /usr/bin/apt-get -q update, /usr/bin/apt-get -q -y -o Dpkg\:\:Options\:\:=--force-confdef -o Dpkg\:\:Options\:\:=--force-confold install --no-install-recommends git`.
+    Учтите: `docker` и `apt-get install` по сути дают root-доступ; `docker compose up` исполняет код из репозитория.
+    Поэтому runbook развёртывания — только `normal` change с согласованием человеком и в maintenance window.
+  - Факты post_check: `PackageInstalled` (`dpkg-query -W -f=${Status}` = `install ok installed`), `PackagesConsistent`
+    (`dpkg --audit` пуст), `DockerContainerRunning` (`docker inspect -f {{.State.Running}}`), `ComposeProjectRunning`
+    (`docker compose -p <name> ps --status running -q` не пуст). Read-only учётке для двух последних нужна группа `docker`.
 - Факты: `UnitActive` (ActiveState=active); `RestartsLastHour` — 0, если unit активен непрерывно > 1 ч
   (`ActiveEnterTimestampMonotonic` vs `/proc/uptime`), иначе `NRestarts` + перезапуски этим процессом за час
   (оценка сверху); `DiskUsagePercent` — максимум по постоянным ФС (tmpfs/overlay/… исключены);

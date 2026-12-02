@@ -2,9 +2,9 @@
 
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useState, type FormEvent } from "react";
+import { Suspense, useMemo, useState, type FormEvent } from "react";
 import { Icon } from "@/components/Icon";
-import { Badge, DataState, Notice, PageHeader, ProblemView, TableWrap } from "@/components/ui";
+import { Badge, DataState, Notice, PageHeader, Pagination, ProblemView, TableWrap, usePaged } from "@/components/ui";
 import { useApi, useAuth } from "@/lib/auth/AuthProvider";
 import { useI18n } from "@/lib/i18n/I18nProvider";
 import { can } from "@/lib/permissions";
@@ -29,6 +29,13 @@ function Audit() {
   const [draft, setDraft] = useState(object);
   const logs = useResource(() => api.auditLogs(object || undefined), [api, object]);
   const integrity = useResource(() => api.auditIntegrity(), [api]);
+  // Новые записи — сверху; журнал постраничный, чтобы не выводить тысячи строк одним полотном.
+  const newestFirst = useMemo(() => [...(logs.data?.items ?? [])].reverse(), [logs.data]);
+  const pager = usePaged(newestFirst);
+  const resetFilter = () => {
+    setDraft("");
+    router.replace(pathname);
+  };
 
   const apply = (e: FormEvent) => {
     e.preventDefault();
@@ -97,31 +104,25 @@ function Audit() {
         <form className="toolbar" onSubmit={apply} role="search">
           <div className="field" style={{ flex: "1 1 280px" }}>
             <label htmlFor="audit-object">{t("audit.filterObject")}</label>
-            <input id="audit-object" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="uuid" />
+            <input id="audit-object" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="uuid" className="mono" />
           </div>
           <button type="submit" className="btn">
             {t("common.apply")}
           </button>
           {object ? (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => {
-                setDraft("");
-                router.replace(pathname);
-              }}
-            >
-              {t("common.reset")}
+            <button type="button" className="btn btn-ghost" onClick={resetFilter}>
+              {t("common.resetFilters")}
             </button>
           ) : null}
         </form>
-        <DataState res={logs} isEmpty={(d) => d.items.length === 0} emptyText={t("audit.empty")}>
-          {(d) => (
+        <DataState res={logs} isEmpty={(d) => d.items.length === 0} emptyText={t("audit.empty")} filtered={!!object} onReset={resetFilter}>
+          {() => (
+            <>
             <TableWrap label={t("audit.log")}>
               <table data-testid="audit-table">
                 <thead>
                   <tr>
-                    <th scope="col">#</th>
+                    <th scope="col" className="num">#</th>
                     <th scope="col">{t("common.time")}</th>
                     <th scope="col">{t("audit.actor")}</th>
                     <th scope="col">{t("audit.action")}</th>
@@ -131,9 +132,9 @@ function Audit() {
                   </tr>
                 </thead>
                 <tbody>
-                  {[...d.items].reverse().map((e) => (
+                  {pager.slice.map((e) => (
                     <tr key={e.seq}>
-                      <td>{e.seq}</td>
+                      <td className="num">{e.seq}</td>
                       <td className="nowrap">{fmtDate(e.at)}</td>
                       <td>
                         <code>{e.actor}</code>
@@ -172,6 +173,8 @@ function Audit() {
                 </tbody>
               </table>
             </TableWrap>
+            <Pagination pager={pager} />
+            </>
           )}
         </DataState>
       </section>

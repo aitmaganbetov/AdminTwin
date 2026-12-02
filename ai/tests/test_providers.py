@@ -76,10 +76,12 @@ def test_capabilities_are_declared_per_provider_and_mode() -> None:
     claude = CLAUDE_MODE_CAPABILITIES[ConnectionMode.API_KEY]
     assert Capability.TOOL_CALLING in claude.supported()
     assert Capability.EMBEDDINGS not in claude.supported()
-    # подписочные режимы не взаимозаменяемы с API-ключом
-    assert CLAUDE_MODE_CAPABILITIES[ConnectionMode.SUBSCRIPTION].tool_calling is False
+    # подписочные режимы не взаимозаменяемы с API-ключом: tool-calling эмулируется, embeddings нет
+    assert CLAUDE_MODE_CAPABILITIES[ConnectionMode.SUBSCRIPTION].tool_calling is True
+    assert CLAUDE_MODE_CAPABILITIES[ConnectionMode.SUBSCRIPTION].embeddings is False
+    assert CLAUDE_MODE_CAPABILITIES[ConnectionMode.SUBSCRIPTION].max_context < claude.max_context
     assert OPENAI_MODE_CAPABILITIES[ConnectionMode.API_KEY].embeddings is True
-    assert OPENAI_MODE_CAPABILITIES[ConnectionMode.SUBSCRIPTION].tool_calling is False
+    assert OPENAI_MODE_CAPABILITIES[ConnectionMode.SUBSCRIPTION].embeddings is False
 
 
 def test_subscription_modes_are_gated() -> None:

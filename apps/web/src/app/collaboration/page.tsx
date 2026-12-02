@@ -3,13 +3,16 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useMemo, useState, type FormEvent } from "react";
+import { Investigation } from "@/components/agentTask";
 import { Icon } from "@/components/Icon";
 import { Badge, DataState, Dialog, ModuleUnavailable, Notice, PageHeader, ProblemView, StatusBadge, TableWrap } from "@/components/ui";
 import { buildTaskTree, taskId, taskList, type TaskNode } from "@/lib/api/endpoints";
+import type { DeskTask } from "@/lib/api/infra";
 import { isApiError, type ApiError } from "@/lib/api/problem";
 import type { StreamState } from "@/lib/api/sse";
 import { TERMINAL_TASK_STATUSES, type AgentTask, type StreamEvent } from "@/lib/api/types";
 import { useApi, useAuth } from "@/lib/auth/AuthProvider";
+import { useAssets } from "@/lib/hooks";
 import type { MessageKey } from "@/lib/i18n/core";
 import { useI18n } from "@/lib/i18n/I18nProvider";
 import { can } from "@/lib/permissions";
@@ -275,6 +278,10 @@ function TaskDetail({ id }: { id: string }) {
     () => (tk ? taskAgentRows(tk, ((registry.data?.items || []) as unknown as RegistryAgent[]) ?? []) : []),
     [tk, registry.data],
   );
+  const assets = useAssets();
+  const agentName = (id: string | null | undefined) => (registry.data?.items || []).find((a) => a.id === id)?.name || id || "—";
+  const assetName = (id: string | null | undefined) => (id ? assets.byId.get(id)?.name || id.slice(0, 8) : "—");
+  const desk = tk as DeskTask | undefined;
 
   const act = async (fn: () => Promise<unknown>, msg: string) => {
     setErr(null);
@@ -326,6 +333,26 @@ function TaskDetail({ id }: { id: string }) {
                 <dt>{t("change.incident")}</dt>
                 <dd>
                   <Link href={`/incidents/${tk.incident_id}`}>{tk.incident_id}</Link>
+                </dd>
+              </>
+            ) : null}
+            {desk?.target_agent ? (
+              <>
+                <dt>{t("inv.assignedTo")}</dt>
+                <dd>
+                  <Link href={`/agents/${desk.target_agent}`}>{agentName(desk.target_agent)}</Link>
+                </dd>
+              </>
+            ) : null}
+            {desk?.scope?.asset_ids?.length ? (
+              <>
+                <dt>{t("ws.taskObject")}</dt>
+                <dd>
+                  {desk.scope.asset_ids.map((a) => (
+                    <span key={a}>
+                      <Link href={`/infrastructure/${a}`}>{assetName(a)}</Link>{" "}
+                    </span>
+                  ))}
                 </dd>
               </>
             ) : null}
@@ -396,6 +423,9 @@ function TaskDetail({ id }: { id: string }) {
               </ul>
             </>
           ) : null}
+
+          <h3 style={{ marginTop: 12 }}>{t("inv.title")}</h3>
+          {desk ? <Investigation task={desk} agentName={agentName} assetName={assetName} assetHref={(a) => `/infrastructure/${a}`} /> : null}
 
           {allowed && !terminal ? (
             <div className="stack" style={{ marginTop: 12 }}>

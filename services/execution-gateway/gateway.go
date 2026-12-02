@@ -124,6 +124,13 @@ type Credential struct {
 	ClientCert []byte // PEM mTLS (Docker API)
 	ClientKey  []byte
 	CACert     []byte
+	// SNMPv3 USM (authPriv): пароли аутентификации и шифрования — секреты; протоколы и контекст —
+	// несекретные параметры профиля, хранятся вместе с секретом.
+	AuthPassword string
+	PrivPassword string
+	AuthProtocol string // SHA | SHA-256 | SHA-384 | SHA-512
+	PrivProtocol string // AES-128 | AES-192 | AES-256 | AES-192-C | AES-256-C
+	ContextName  string
 }
 
 // String не раскрывает секреты.
@@ -137,7 +144,8 @@ func (c Credential) MarshalJSON() ([]byte, error) { return []byte(`"[REDACTED]"`
 
 // Empty — материал не выдан.
 func (c Credential) Empty() bool {
-	return c.Username == "" && c.Password == "" && len(c.PrivateKey) == 0 && c.Token == "" && len(c.ClientCert) == 0
+	return c.Username == "" && c.Password == "" && len(c.PrivateKey) == 0 && c.Token == "" && len(c.ClientCert) == 0 &&
+		c.AuthPassword == "" && c.PrivPassword == ""
 }
 
 // CredentialBroker — Vault / OpenBao. Недоступность = исполнения невозможны (§17.2).
@@ -155,6 +163,15 @@ type Facts interface {
 	DiskUsagePercent(tenantID, assetID string) (float64, error)
 	LogWritersHealthy(tenantID, assetID string) (bool, error)
 	HealthOK(tenantID, assetID, endpoint string) (bool, error)
+}
+
+// InstallFacts — факты для post_check runbook установки и развёртывания. Необязательное расширение Facts:
+// если источник фактов его не реализует, соответствующие проверки проваливаются (fail closed).
+type InstallFacts interface {
+	PackageInstalled(tenantID, assetID, pkg string) (bool, error)
+	PackagesConsistent(tenantID, assetID string) (bool, error)
+	DockerContainerRunning(tenantID, assetID, name string) (bool, error)
+	ComposeProjectRunning(tenantID, assetID, project string) (bool, error)
 }
 
 // EvidenceSink сохраняет evidence с digest.
@@ -197,7 +214,7 @@ func (g *Gateway) Run(ctx context.Context, req Request) Result {
 
 	// Preflight выполняется независимо от решения согласующих (§11.1).
 	for _, c := range req.Runbook.Preflight {
-		ok, skipped, detail := g.check(req, c)
+		ok, skipped, detail := g.checkStep(req, c)
 		step("preflight", c.Check, ok, skipped, detail)
 		if !ok && !skipped {
 			return finish(StatusPreflightFailed)
@@ -281,7 +298,7 @@ func (g *Gateway) Run(ctx context.Context, req Request) Result {
 	}
 
 	for _, c := range req.Runbook.PostCheck {
-		ok, skipped, detail := g.check(req, c)
+		ok, skipped, detail := g.checkStep(req, c)
 		step("post_check", c.Check, ok, skipped, detail)
 		if !ok && !skipped {
 			g.compensate(req, &res)

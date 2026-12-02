@@ -275,6 +275,50 @@ func (b *Broker) ReadOnly(ctx context.Context, tenantID, ref string) (discovery.
 	return toDiscovery(c), err
 }
 
+// PutSecret записывает секрет в KV v2 (онбординг учётки из UI-мастера сразу в Vault, §18.4).
+// Путь проходит те же проверки, что и чтение (tenant-сегмент, запрет sys/auth/metadata); значения не
+// журналируются и не попадают в тексты ошибок. Разрешены только пути KV v2 (<mount>/data/<path>).
+func (b *Broker) PutSecret(ctx context.Context, tenantID, ref string, data map[string]any) error {
+	ref, err := b.checkRef(tenantID, ref)
+	if err != nil {
+		return err
+	}
+	if !isKV2(strings.Split(ref, "/")) {
+		return fmt.Errorf("%w: only KV v2 paths (<mount>/data/<path>) can be written", ErrBadRef)
+	}
+	if len(data) == 0 {
+		return ErrEmptySecret
+	}
+	cctx, cancel := context.WithTimeout(ctx, b.cfg.Timeout)
+	defer cancel()
+	if _, err := b.call(cctx, http.MethodPost, ref, map[string]any{"data": data}, nil); err != nil {
+		return err
+	}
+	b.log.Info("secret written", "tenant_id", tenantID, "ref", ref)
+	return nil
+}
+
+// DeleteSecret удаляет последнюю версию секрета KV v2 (профиль доступа удалён администратором).
+func (b *Broker) DeleteSecret(ctx context.Context, tenantID, ref string) error {
+	ref, err := b.checkRef(tenantID, ref)
+	if err != nil {
+		return err
+	}
+	if !isKV2(strings.Split(ref, "/")) {
+		return fmt.Errorf("%w: only KV v2 paths can be deleted", ErrBadRef)
+	}
+	cctx, cancel := context.WithTimeout(ctx, b.cfg.Timeout)
+	defer cancel()
+	_, err = b.call(cctx, http.MethodDelete, ref, nil, nil)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// Kind — вид хранилища секретов для UI и проверки здоровья.
+func (b *Broker) Kind() string { return "vault" }
+
 // Health проверяет, что Vault инициализирован и распечатан (sys/health).
 func (b *Broker) Health(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(ctx, b.cfg.Timeout)
@@ -533,7 +577,8 @@ func newHandle() string {
 }
 
 // credentialFrom — поля секрета: username, password, private_key (ssh_private_key), token (api_token),
-// client_cert (tls_cert), client_key (tls_key), ca_cert (tls_ca). Неизвестные поля игнорируются.
+// client_cert (tls_cert), client_key (tls_key), ca_cert (tls_ca); SNMPv3 USM — auth_password, priv_password
+// (секреты) и auth_protocol, priv_protocol, context_name (параметры). Неизвестные поля игнорируются.
 func credentialFrom(m map[string]any) (gateway.Credential, error) {
 	str := func(keys ...string) string {
 		for _, k := range keys {
@@ -551,6 +596,12 @@ func credentialFrom(m map[string]any) (gateway.Credential, error) {
 		ClientCert: bytesOrNil(str("client_cert", "tls_cert")),
 		ClientKey:  bytesOrNil(str("client_key", "tls_key")),
 		CACert:     bytesOrNil(str("ca_cert", "tls_ca")),
+		// SNMPv3 USM (профиль snmpv3_usm).
+		AuthPassword: str("auth_password"),
+		PrivPassword: str("priv_password"),
+		AuthProtocol: str("auth_protocol"),
+		PrivProtocol: str("priv_protocol"),
+		ContextName:  str("context_name"),
 	}
 	if c.Empty() && len(c.CACert) == 0 {
 		return gateway.Credential{}, ErrEmptySecret
@@ -567,5 +618,6 @@ func bytesOrNil(s string) []byte {
 
 func toDiscovery(c gateway.Credential) discovery.Credential {
 	return discovery.Credential{Username: c.Username, Password: c.Password, PrivateKey: c.PrivateKey, Token: c.Token,
-		ClientCert: c.ClientCert, ClientKey: c.ClientKey, CACert: c.CACert}
+		ClientCert: c.ClientCert, ClientKey: c.ClientKey, CACert: c.CACert,
+		AuthPassword: c.AuthPassword, PrivPassword: c.PrivPassword, AuthProtocol: c.AuthProtocol, PrivProtocol: c.PrivProtocol, ContextName: c.ContextName}
 }

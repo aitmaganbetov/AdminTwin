@@ -1,5 +1,8 @@
 // Эндпоинты API v1. Реализованные ядром — openapi.yaml; модули Этапа 1 — stage1-contracts.md.
 import type { ApiClient, ApiResponse } from "./client";
+import { aiEndpoints } from "./ai";
+import { infraEndpoints } from "./infra";
+import { policyEndpoints } from "./policy";
 import type {
   AgentDefinition,
   AgentTask,
@@ -106,6 +109,11 @@ export function endpoints(c: ApiClient) {
     aiProviders: () => c.get<ListResponse<AiProvider>>("/api/v1/ai/providers"),
     modelProfiles: () => c.get<ListResponse<ModelProfile>>("/api/v1/ai/model-profiles"),
     aiUsage: () => c.get<AiUsage>("/api/v1/ai/usage"),
+
+    // --- «Оборудование и ВМ» и рабочие вкладки агентов
+    ...infraEndpoints(c),
+    ...aiEndpoints(c),
+    ...policyEndpoints(c),
   };
 }
 

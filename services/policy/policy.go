@@ -208,7 +208,7 @@ func (Builtin) Evaluate(in Input) (Decision, error) {
 		d.Outcome = OutcomeRequiresApproval
 		d.RequiredApprovals = n
 		d.ApproverRoles = roles
-		why(why2)
+		why("%s", why2)
 	}
 	managers := []identity.Role{identity.RoleTenantAdmin, identity.RoleITManager}
 	withEngineer := []identity.Role{identity.RoleTenantAdmin, identity.RoleITManager, identity.RoleEngineer}

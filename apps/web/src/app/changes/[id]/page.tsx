@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 import { Icon } from "@/components/Icon";
+import { RunbookSummary } from "@/components/RunbookSummary";
 import {
   Badge,
   ConfidenceBar,
@@ -71,11 +72,7 @@ function ChangeDetail() {
                 <span className="mono small">{ch.id}</span>
               </span>
             }
-            actions={
-              <Link className="btn" href="/changes">
-                {t("common.back")}
-              </Link>
-            }
+            back={{ href: "/changes", label: t("nav.changes") }}
           />
           {created ? (
             <Notice tone={created === "202" ? "info" : "success"} title={t(created === "202" ? "change.created.202" : "change.created.201")}>
@@ -151,7 +148,7 @@ function ChangeBody({ ch, reload }: { ch: Change; reload: () => void }) {
                 <ul className="small" style={{ margin: 0, paddingLeft: 18 }}>
                   {Object.entries(ch.params).map(([k, v]) => (
                     <li key={k}>
-                      <code>{k}</code> = <code>{JSON.stringify(v)}</code>
+                      <code>{k}</code> = <code>{k.endsWith("_hash") ? "••••••" : JSON.stringify(v)}</code>
                     </li>
                   ))}
                 </ul>
@@ -189,6 +186,8 @@ function ChangeBody({ ch, reload }: { ch: Change; reload: () => void }) {
 
         <ApprovalPanel ch={ch} reload={reload} />
       </div>
+
+      <BeforeApproval ch={ch} assetName={asset?.name} />
 
       <div className="grid grid-2">
         <PolicyPanel ch={ch} />
@@ -515,6 +514,57 @@ function ImpactPanel({ ch }: { ch: Change }) {
           )}
         </>
       )}
+    </section>
+  );
+}
+
+/**
+ * «Перед согласованием»: целевой объект, операция, ожидаемый результат (из post-check runbook с параметрами
+ * change) и способ проверки. Источник — каталог runbook ядра, а не текст агента.
+ */
+function BeforeApproval({ ch, assetName }: { ch: Change; assetName?: string }) {
+  const { t, te } = useI18n();
+  const api = useApi();
+  const runbooks = useResource(() => api.runbooks(), [api]);
+  const rb = (runbooks.data?.items || []).find((r) => r.id === ch.runbook_id);
+  const params = (ch.params || {}) as Record<string, unknown>;
+  const vars: Record<string, string> = Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)]));
+  return (
+    <section className="card" aria-labelledby="ch-before" data-testid="before-approval">
+      <h2 id="ch-before">{t("change.before.title")}</h2>
+      <dl className="kv">
+        <dt>{t("change.before.object")}</dt>
+        <dd>
+          <Link href={`/infrastructure/${ch.asset_id}`}>{assetName || ch.asset_id}</Link>
+        </dd>
+        <dt>{t("change.before.operation")}</dt>
+        <dd>
+          {rb?.title || ch.runbook_id}{" "}
+          {Object.keys(vars).length ? <code className="small">{Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(", ")}</code> : null}
+        </dd>
+        <dt>{t("change.before.expected")}</dt>
+        <dd data-testid="expected-result">
+          {rb ? (
+            <ul className="small" style={{ margin: 0, paddingLeft: 18 }}>
+              {rb.post_check.map((c, i) => (
+                <li key={i}>{t(`expect.${c.check}` as MessageKey, { ...vars, unit: vars.unit || "", container_id: vars.container_id || "", directory: vars.directory || "" })}</li>
+              ))}
+            </ul>
+          ) : (
+            "—"
+          )}
+        </dd>
+        <dt>{t("change.before.verification")}</dt>
+        <dd className="small">
+          {rb ? rb.post_check.map((c) => te("check", c.check)).join(", ") : "—"}. {t("change.before.verificationNote")}
+        </dd>
+      </dl>
+      {rb ? (
+        <details>
+          <summary className="small">{t("change.before.runbook")}</summary>
+          <RunbookSummary rb={rb} compact />
+        </details>
+      ) : null}
     </section>
   );
 }

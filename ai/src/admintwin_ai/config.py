@@ -19,9 +19,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from admintwin_ai.errors import ProviderConfigError
 from admintwin_ai.profiles import ModelProfile, ProfileRegistry
 from admintwin_ai.providers.base import ConnectionMode, LLMProvider, ProviderCapabilities
-from admintwin_ai.providers.claude import ClaudeProvider
+from admintwin_ai.providers.claude import CLAUDE_MODE_CAPABILITIES, ClaudeProvider
+from admintwin_ai.providers.claude.subscription import ClaudeAgentSDKRunner
 from admintwin_ai.providers.local import LocalProvider
-from admintwin_ai.providers.openai import OpenAIProvider
+from admintwin_ai.providers.openai import OPENAI_MODE_CAPABILITIES, OpenAIProvider
+from admintwin_ai.providers.openai.codex import CodexCLIRunner
+from admintwin_ai.providers.subscription import SubscriptionProvider
 
 
 class SecretResolver(Protocol):
@@ -52,6 +55,13 @@ class ProviderConfig(BaseModel):
     max_retries: int = 2
     # claude
     server_side_fallback: bool = False
+    # mode: subscription (§6.2 b, §6.7; release gate ADR-007)
+    #   claude: oauth_token_ref (`claude setup-token`) и/или config_dir (`claude /login`)
+    #   openai: codex_home (`codex login`)
+    oauth_token_ref: str | None = None
+    config_dir: str | None = None
+    codex_home: str | None = None
+    cli_path: str | None = None
     # openai
     organization: str | None = None
     # local
@@ -75,8 +85,37 @@ def load_config(path: str | Path) -> AIConfig:
     return AIConfig.model_validate(raw)
 
 
+def build_subscription_provider(provider_id: str, cfg: ProviderConfig,
+                                resolver: SecretResolver, *, enabled: bool,
+                                runner: Any | None = None) -> SubscriptionProvider:
+    """Подписочный канал. ``enabled=False`` (feature flag) — канал выключен, секреты
+    не разрешаются, профили на нём отключаются (маршрутизатор уходит на API-ключ/Local)."""
+    if cfg.kind == "local":
+        raise ProviderConfigError(f"provider '{provider_id}': local has no subscription mode")
+    caps = (CLAUDE_MODE_CAPABILITIES if cfg.kind == "claude"
+            else OPENAI_MODE_CAPABILITIES)[ConnectionMode.SUBSCRIPTION]
+    probe = None
+    if enabled and runner is None:
+        if cfg.kind == "claude":
+            token = resolver.resolve(cfg.oauth_token_ref) if cfg.oauth_token_ref else None
+            claude = ClaudeAgentSDKRunner(provider_id, oauth_token=token,
+                                          config_dir=cfg.config_dir, cli_path=cfg.cli_path,
+                                          timeout_s=cfg.timeout_s)
+            runner, probe = claude, claude.probe
+        else:
+            codex = CodexCLIRunner(provider_id, codex_home=cfg.codex_home,
+                                   cli_path=cfg.cli_path, timeout_s=cfg.timeout_s)
+            runner, probe = codex, codex.probe
+    return SubscriptionProvider(provider_id, kind=cfg.kind, capabilities=caps,
+                                runner=runner if enabled else None, probe=probe)
+
+
 def build_provider(provider_id: str, cfg: ProviderConfig, resolver: SecretResolver,
-                   client: Any | None = None) -> LLMProvider:
+                   client: Any | None = None, *,
+                   subscription_enabled: bool = False) -> LLMProvider:
+    if cfg.mode is ConnectionMode.SUBSCRIPTION:
+        return build_subscription_provider(provider_id, cfg, resolver,
+                                           enabled=subscription_enabled, runner=client)
     api_key = resolver.resolve(cfg.api_key_ref) if cfg.api_key_ref and client is None else None
     if cfg.kind == "claude":
         return ClaudeProvider(provider_id, mode=cfg.mode, api_key=api_key, base_url=cfg.base_url,
@@ -97,11 +136,29 @@ def build_provider(provider_id: str, cfg: ProviderConfig, resolver: SecretResolv
 
 
 def build_registry(config: AIConfig, resolver: SecretResolver,
-                   clients: Mapping[str, Any] | None = None) -> ProfileRegistry:
-    """``clients`` — подмена SDK-клиентов по id провайдера (тесты, DI)."""
+                   clients: Mapping[str, Any] | None = None, *,
+                   subscription_enabled: bool = False) -> ProfileRegistry:
+    """``clients`` — подмена SDK-клиентов (для подписки — раннеров) по id провайдера.
+
+    ``subscription_enabled`` — feature flag подписочных каналов (§6.7): выключен —
+    профили на подписке получают ``enabled=False`` и маршрутизатор переходит к
+    следующему кандидату (API-ключ / Local) без потери функций.
+    """
     clients = clients or {}
     providers = {
-        pid: build_provider(pid, cfg, resolver, clients.get(pid))
+        pid: build_provider(pid, cfg, resolver, clients.get(pid),
+                            subscription_enabled=subscription_enabled)
         for pid, cfg in config.providers.items()
     }
-    return ProfileRegistry(config.model_profiles(), providers)
+    profiles: list[ModelProfile] = []
+    for profile in config.model_profiles():
+        cfg = config.providers.get(profile.provider)
+        if cfg is not None and cfg.mode is ConnectionMode.SUBSCRIPTION:
+            if not profile.owner_tenant_id:
+                raise ProviderConfigError(
+                    f"profile '{profile.id}' uses subscription provider '{profile.provider}': "
+                    "owner_tenant_id is required (customer's own account only, §6.8)")
+            if not subscription_enabled:
+                profile = profile.model_copy(update={"enabled": False})
+        profiles.append(profile)
+    return ProfileRegistry(profiles, providers)

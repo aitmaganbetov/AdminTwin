@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { KillSwitchStatus } from "@/lib/api/types";
 import { useAuth } from "@/lib/auth/AuthProvider";
 import { DEMO_TENANTS } from "@/lib/auth/dev";
@@ -24,6 +24,7 @@ export const NAV: { group: MessageKey; items: NavItem[] }[] = [
     items: [
       { href: "/", key: "nav.commandCenter", icon: "dashboard" },
       { href: "/incidents", key: "nav.incidents", icon: "alert" },
+      { href: "/agents", key: "nav.agents", icon: "cpu" },
       { href: "/collaboration", key: "nav.collaboration", icon: "agents" },
       { href: "/changes", key: "nav.changes", icon: "changes" },
     ],
@@ -31,6 +32,7 @@ export const NAV: { group: MessageKey; items: NavItem[] }[] = [
   {
     group: "nav.group.inventory",
     items: [
+      { href: "/infrastructure", key: "nav.infrastructure", icon: "plug" },
       { href: "/assets", key: "nav.assets", icon: "server" },
       { href: "/topology", key: "nav.topology", icon: "topology" },
     ],
@@ -95,6 +97,7 @@ function Shell({ children, mode }: { children: ReactNode; mode: "dev" | "oidc" }
   const { identity, logout, api } = useAuth();
   const router = useRouter();
   const [navOpen, setNavOpen] = useState(false);
+  const menuBtn = useRef<HTMLButtonElement>(null);
   const kill = useResource(() => api.killSwitch(), [api], { intervalMs: 15000 });
 
   useEffect(() => {
@@ -104,8 +107,17 @@ function Shell({ children, mode }: { children: ReactNode; mode: "dev" | "oidc" }
 
   useEffect(() => {
     if (!navOpen) return;
+    // Открытое меню получает фокус: текущий раздел или первый пункт.
+    const nav = document.getElementById("primary-nav");
+    requestAnimationFrame(() =>
+      (nav?.querySelector<HTMLElement>('[aria-current="page"]') ?? nav?.querySelector<HTMLElement>("a"))?.focus(),
+    );
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setNavOpen(false);
+      if (e.key === "Escape") {
+        setNavOpen(false);
+        // Панель скрывается: фокус возвращается на кнопку, которая её открыла.
+        menuBtn.current?.focus();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -122,6 +134,7 @@ function Shell({ children, mode }: { children: ReactNode; mode: "dev" | "oidc" }
       <div className="shell">
         <header className="header">
           <button
+            ref={menuBtn}
             type="button"
             className="btn btn-ghost icon-btn menu-button"
             aria-expanded={navOpen}
@@ -156,6 +169,7 @@ function Shell({ children, mode }: { children: ReactNode; mode: "dev" | "oidc" }
               value={locale}
               onChange={(e) => setLocale(e.target.value as Locale)}
               data-testid="lang-select"
+            title={t("settings.language")}
             >
               {LOCALES.map((l) => (
                 <option key={l} value={l}>

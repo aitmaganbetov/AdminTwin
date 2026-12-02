@@ -58,6 +58,10 @@ docker build -f infra/docker/Dockerfile.orchestrator -t admintwin-orchestrator:d
 | `ADMINTWIN_CORE_URL` | `http://localhost:8080` | ядро: `/api/v1/tools/{name}`, `/api/v1/changes`, `/api/v1/incidents/{id}/rca`, `/api/v1/assets/{id}` |
 | `ADMINTWIN_ORCHESTRATOR_HOST` / `_PORT` | `0.0.0.0` / `8090` | адрес HTTP API |
 | `ADMINTWIN_AI_CONFIG` | — | YAML провайдеров и Model Profiles (`config/model-profiles.example.yaml`); без него задачи агентов → `blocked` |
+| `ADMINTWIN_AI_SUBSCRIPTION_ENABLED` | `false` | feature flag подписочных каналов Claude Agent SDK / Codex CLI (§6.7, release gate ADR-007); `false` — профили подписки выключены, маршрутизатор уходит на API-ключ / Local |
+| `ADMINTWIN_AI_SUBSCRIPTION_DIR` | — | каталог учётных данных подписок, подключённых из панели (0700/0600); без него — до перезапуска |
+| `ADMINTWIN_AI_CLAUDE_CLI` | встроенный в claude-agent-sdk | CLI Claude для входа из панели и вызовов подписки |
+| `ADMINTWIN_AI_CODEX_CLI` | `codex` из PATH | Codex CLI для входа из панели и вызовов подписки |
 | `ADMINTWIN_AI_OFFLINE_FAKE` | `false` | все профили обслуживает детерминированная офлайн-модель (dev/CI) |
 | `ADMINTWIN_NATS_URL` | — | задан — шина NATS JetStream, иначе in-process |
 | `ADMINTWIN_TENANT_POLICIES` | — | YAML `tenants: {<id>: {local_only, pii_masked_external, on_budget_exhausted, ...}}` (`TenantAIPolicy`) |
@@ -203,11 +207,47 @@ NATS: stream `ADMINTWIN_AGENTS`, durable consumer на агента с deliver g
 |---|---|---|---|
 | `ClaudeProvider` | `anthropic` 2.x | `api_key` | `output_config.effort` и structured output из профиля; sampling-параметры не отправляются (API 2026-10-21); только `tool_choice=auto`; `stop_reason=refusal` → `finish_reason="refusal"`; опционально server-side fallback (`server_side_fallback: true`, beta `server-side-fallback-2026-07-01`, `fallbacks="default"`); embeddings не поддерживаются |
 | `OpenAIProvider` | `openai` | `api_key` | Chat Completions, `max_completion_tokens`, `response_format=json_schema`, embeddings |
+| `SubscriptionProvider` (claude) | `claude-agent-sdk` (встроенный Claude Code CLI) | `subscription` | подписка клиента: `oauth_token_ref` (токен `claude setup-token`) или `config_dir` (`claude /login`); `ANTHROPIC_API_KEY` в окружении CLI обнуляется; встроенные инструменты/MCP/настройки CLI выключены, `max_turns=1`; сигналы лимита подписки → `limit_state()` |
+| `SubscriptionProvider` (openai) | Codex CLI (`codex exec --json`) | `subscription` | подписка ChatGPT/Codex клиента: `codex_home` (`codex login`); песочница `read-only`, пустой рабочий каталог, минимальное окружение без ключей платформы |
 | `LocalProvider` | `openai` + `base_url` | `openai_compatible` | vLLM/Ollama/llama.cpp/LM Studio/TGI; capabilities объявляются в конфиге; `base_url` обязан быть в `allowed_endpoints`; `health(model)` проверяет закреплённую модель |
 
 Каждый провайдер×режим объявляет `supported_capabilities` (`tool_calling`, `structured_output`,
-`streaming`, `embeddings`, `max_context`). Подписочные режимы (Claude Agent SDK / Codex CLI)
-объявлены, но не подключаются: release gate ADR-007 (§6.8).
+`streaming`, `embeddings`, `max_context`).
+
+**Подписочные каналы (§6.2 b, §6.7).** Release gate ADR-007 (§6.8): только Enterprise и только
+учётная запись самого клиента; по умолчанию выключены (`ADMINTWIN_AI_SUBSCRIPTION_ENABLED`).
+
+*Из панели (основной способ).* Платформа: `pip install 'admintwin-ai[subscription]'` (Claude
+Agent SDK со встроенным CLI; для Codex — `npm i -g @openai/codex`),
+`ADMINTWIN_AI_SUBSCRIPTION_ENABLED=true`, `ADMINTWIN_AI_SUBSCRIPTION_DIR=<том>` (без него
+подключения живут до перезапуска). Tenant Admin на странице «AI» нажимает «Войти через
+Claude» / «Войти через ChatGPT»: оркестратор (`service/sublogin.py`) сам запускает штатный вход
+CLI в каталоге tenant — `claude auth login --claudeai` (`CLAUDE_CONFIG_DIR`) или
+`codex login --device-auth` (`CODEX_HOME`) — и отдаёт панели ссылку. Claude: админ входит по
+ссылке и вставляет показанный код `…#…` (`POST …/login/code`); Codex: вводит на странице
+одноразовый код из панели, панель опрашивает `GET …/login`. Вход живёт 15 минут в памяти
+одного экземпляра оркестратора; CLI сам обновляет OAuth-токен. Пути к CLI —
+`ADMINTWIN_AI_CLAUDE_CLI` (по умолчанию встроенный в SDK) и `ADMINTWIN_AI_CODEX_CLI`
+(по умолчанию `codex` из PATH). Запасной способ — вставить вручную токен
+`claude setup-token` или содержимое `~/.codex/auth.json`. Оркестратор (`service/subscriptions.py`, API `/v1/ai/subscriptions`) проверяет
+учётные данные пробным запросом, хранит их в каталоге с правами 0600 (наружу — только
+подсказка `…abcd`), регистрирует профиль `sub-<kind>-<hash tenant>` с `owner_tenant_id` и
+ставит его первым в маршрутизации задач этого tenant; API-ключ / Local остаются fallback.
+Политика tenant `subscription_allowed: false` запрещает подключение.
+
+*Из конфигурации* — `config/model-profiles.subscription.example.yaml`: провайдер с
+`mode: subscription` (`oauth_token_ref` / `config_dir` / `codex_home`), `owner_tenant_id` у
+каждого профиля обязателен, в политике tenant `subscription_allowed: true`.
+
+Tool-calling и structured output CLI в формате AdminTwin не дают — они эмулируются текстовым
+протоколом (`providers/subscription.py`): инструменты описываются в системном промпте, модель
+отвечает блоками `<tool_call>{"name", "arguments"}</tool_call>`, выполняет инструменты только
+AdminTwin (политики, аудит, маскирование); для `response_schema` из ответа извлекается JSON.
+Встроенные инструменты CLI выключены, API-ключ платформы в окружение CLI не попадает.
+Маршрутизатор отдаёт профиль подписки только tenant-владельцу. Rate-limit подписки: сигналы CLI
+(`allowed` / `allowed_warning` / `rejected`, утилизация, время сброса) видны в панели и
+`/healthz`; после `rejected` провайдер до сброса окна сразу отвечает `ProviderRateLimitedError` —
+fallback по secondary / Local. Цена профиля подписки — `0`, токены учитываются в бюджетах.
 
 **Model Profiles.** Идентификаторы моделей задаются только в конфигурации
 (`config/model-profiles.example.yaml`); в коде адаптеров значений по умолчанию нет.

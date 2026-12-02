@@ -1,0 +1,69 @@
+# Пример: подписочные каналы Claude / ChatGPT-Codex (§6.2 вариант b, §6.7).
+#
+# RELEASE GATE ADR-007 (§6.8): только Enterprise, только учётная запись самого клиента,
+# в SaaS — только API-ключи и Local. Нужно заключение юриста до включения в релизе.
+#
+# Включение:
+#   1. pip install 'admintwin-ai[subscription]'          # Claude Agent SDK (+ встроенный CLI)
+#      npm i -g @openai/codex                             # только для Codex
+#   2. Учётные данные клиента (выполняет сам клиент):
+#        Claude: claude setup-token  → токен в Vault/env (CLAUDE_SUB_TOKEN_ACME)
+#                или CLAUDE_CONFIG_DIR=/var/lib/admintwin/claude/acme claude  → /login
+#        Codex:  CODEX_HOME=/var/lib/admintwin/codex/acme codex login
+#   3. ADMINTWIN_AI_SUBSCRIPTION_ENABLED=true  (feature flag; false — профили подписки
+#      выключаются, маршрутизатор уходит на API-ключ / Local без потери функций)
+#   4. В политике tenant: subscription_allowed: true (ADMINTWIN_TENANT_POLICIES)
+#   5. У каждого профиля подписки — owner_tenant_id: подписку одного клиента нельзя
+#      использовать для других tenants.
+#
+# Проще — подключить подписку из панели (страница «AI», Tenant Admin), см. ai/README.md.
+# Tool-calling и structured output в режиме подписки эмулируются текстовым протоколом
+# (embeddings нет). Цена в профиле — 0: подписка оплачивается фиксированно, лимиты
+# подписки отслеживаются по сигналам CLI (/healthz → providers[].subscription_limit).
+
+providers:
+  claude-api:
+    kind: claude
+    mode: api_key
+    api_key_ref: env:ANTHROPIC_API_KEY
+
+  claude-sub-acme:
+    kind: claude
+    mode: subscription
+    oauth_token_ref: env:CLAUDE_SUB_TOKEN_ACME     # vault:... в prod
+    # config_dir: /var/lib/admintwin/claude/acme   # альтернатива токену
+    timeout_s: 300
+
+  codex-sub-acme:
+    kind: openai
+    mode: subscription
+    codex_home: /var/lib/admintwin/codex/acme
+    # cli_path: /usr/local/bin/codex
+    timeout_s: 300
+
+profiles:
+  claude-sub:
+    provider: claude-sub-acme
+    model: claude-sonnet-5-5
+    owner_tenant_id: acme
+    max_output_tokens: 8000
+    params:
+      effort: medium
+    pricing: {input_per_mtok: 0.0, output_per_mtok: 0.0}
+    downgrade_to: claude-api-economy   # при исчерпании/выключении — API-ключ
+
+  codex-sub:
+    provider: codex-sub-acme
+    model: gpt-5.1-codex               # пример; проверьте доступные в подписке модели
+    owner_tenant_id: acme
+    max_output_tokens: 8000
+    pricing: {input_per_mtok: 0.0, output_per_mtok: 0.0}
+    downgrade_to: claude-api-economy
+
+  claude-api-economy:
+    provider: claude-api
+    model: claude-sonnet-5-5
+    max_output_tokens: 16000
+    params:
+      effort: medium
+    pricing: {input_per_mtok: 2.0, output_per_mtok: 10.0}

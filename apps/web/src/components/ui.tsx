@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ApiError } from "@/lib/api/problem";
 import type { MessageKey } from "@/lib/i18n/core";
 import { useI18n } from "@/lib/i18n/I18nProvider";
 import type { Resource } from "@/lib/useResource";
+import { paginate, PAGE_SIZES } from "@/lib/paginate";
 import { Icon } from "./Icon";
 
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger" | "critical" | "dev" | "outline";
@@ -89,10 +90,29 @@ export function StatusBadge({ kind, value }: { kind: StatusKind; value: string |
   return <Badge tone={TONES[kind][v] ?? "neutral"}>{te(`st.${kind}`, v)}</Badge>;
 }
 
-export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: ReactNode; actions?: ReactNode }) {
+/** Заголовок экрана (Carbon page header): необязательная хлебная крошка к родительскому разделу, назначение и главное действие. */
+export function PageHeader({
+  title,
+  subtitle,
+  actions,
+  back,
+}: {
+  title: string;
+  subtitle?: ReactNode;
+  actions?: ReactNode;
+  back?: { href: string; label: string };
+}) {
+  const { t } = useI18n();
   return (
     <div className="page-header">
-      <div>
+      <div className="page-header-text">
+        {back ? (
+          <nav aria-label={t("a11y.breadcrumb")} className="breadcrumb">
+            <Link href={back.href} data-testid="breadcrumb-back">
+              <Icon name="arrowLeft" size={16} /> {back.label}
+            </Link>
+          </nav>
+        ) : null}
         <h1>{title}</h1>
         {subtitle ? <p>{subtitle}</p> : null}
       </div>
@@ -132,7 +152,8 @@ const SPECIAL_CODES = [
 ];
 
 /** Отображение RFC 9457: title/detail/request_id и пояснение для особых типов ошибок. */
-export function ProblemView({ error, onRetry }: { error: ApiError; onRetry?: () => void }) {
+/** hideHint — без общей подсказки по коду ошибки (когда она не относится к контексту формы). */
+export function ProblemView({ error, onRetry, hideHint }: { error: ApiError; onRetry?: () => void; hideHint?: boolean }) {
   const { t } = useI18n();
   const p = error.problem;
   const code = error.code;
@@ -156,7 +177,7 @@ export function ProblemView({ error, onRetry }: { error: ApiError; onRetry?: () 
         <strong>{heading}</strong>
         {p.title && p.title !== heading ? <p className="small">{p.title}{p.status ? ` (HTTP ${p.status})` : ""}</p> : null}
         {p.detail ? <p>{p.detail}</p> : null}
-        {special ? <p className="small">{t(`problem.${special}.hint` as MessageKey)}</p> : null}
+        {special && !hideHint ? <p className="small">{t(`problem.${special}.hint` as MessageKey)}</p> : null}
         {code === "kill-switch-active" ? (
           <p className="small">
             <Link href="/settings">{t("nav.settings")}</Link>
@@ -220,28 +241,55 @@ export function Loading() {
   );
 }
 
-export function Empty({ title, text }: { title?: string; text?: string }) {
+export function Empty({ title, text, action }: { title?: string; text?: string; action?: ReactNode }) {
   const { t } = useI18n();
   return (
     <div className="empty" role="status">
       <h3>{title ?? t("common.empty")}</h3>
       {text ? <p>{text}</p> : null}
+      {action ? <div className="empty-action">{action}</div> : null}
     </div>
   );
 }
 
-/** Загрузка / ошибка / «модуль недоступен» / пусто / данные. */
+/** «По вашему запросу ничего не найдено» — отличается от пустого реестра и предлагает сбросить фильтры. */
+export function NoResults({ onReset }: { onReset?: () => void }) {
+  const { t } = useI18n();
+  return (
+    <Empty
+      title={t("common.noResults.title")}
+      text={t("common.noResults.text")}
+      action={
+        onReset ? (
+          <button type="button" className="btn btn-sm" onClick={onReset} data-testid="reset-filters">
+            {t("common.resetFilters")}
+          </button>
+        ) : null
+      }
+    />
+  );
+}
+
+/**
+ * Загрузка / ошибка / «модуль недоступен» / пусто / данные.
+ * filtered — пустой результат получен при активных фильтрах: показываем «ничего не найдено» и сброс,
+ * а не «записей пока нет».
+ */
 export function DataState<T>({
   res,
   isEmpty,
   emptyText,
   moduleName,
+  filtered,
+  onReset,
   children,
 }: {
   res: Resource<T>;
   isEmpty?: (d: T) => boolean;
   emptyText?: string;
   moduleName?: string;
+  filtered?: boolean;
+  onReset?: () => void;
   children: (d: T) => ReactNode;
 }) {
   if (res.error && (res.error.kind === "module-unavailable" || res.data === undefined)) {
@@ -249,8 +297,79 @@ export function DataState<T>({
     return <ProblemView error={res.error} onRetry={res.reload} />;
   }
   if (res.data === undefined) return <Loading />;
-  if (isEmpty && isEmpty(res.data)) return <Empty text={emptyText} />;
+  if (isEmpty && isEmpty(res.data)) return filtered ? <NoResults onReset={onReset} /> : <Empty title={emptyText} />;
   return <>{children(res.data)}</>;
+}
+
+
+/** Клиентская пагинация: текущая страница сбрасывается в допустимый диапазон при сужении выдачи. */
+export function usePaged<T>(items: readonly T[], initialSize: number = PAGE_SIZES[0]) {
+  const [page, setPage] = useState(1);
+  const [size, setSize] = useState(initialSize);
+  const p = useMemo(() => paginate(items, page, size), [items, page, size]);
+  return {
+    slice: p.slice,
+    page: p.page,
+    pages: p.pages,
+    size,
+    total: items.length,
+    setPage,
+    setSize: (s: number) => {
+      setSize(s);
+      setPage(1);
+    },
+  };
+}
+
+/** Carbon pagination: размер страницы, диапазон записей, предыдущая/следующая страница. */
+export function Pagination({ pager }: { pager: ReturnType<typeof usePaged<unknown>> }) {
+  const { t } = useI18n();
+  const id = useId();
+  const { page, pages, size, total } = pager;
+  if (total <= PAGE_SIZES[0]) return null;
+  const from = (page - 1) * size + 1;
+  const to = Math.min(total, page * size);
+  return (
+    <nav className="pagination" aria-label={t("pager.label")} data-testid="pagination">
+      <div className="pagination-left">
+        <label htmlFor={`${id}-size`}>{t("pager.rows")}</label>
+        <select id={`${id}-size`} value={size} onChange={(e) => pager.setSize(Number(e.target.value))}>
+          {PAGE_SIZES.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+        <span className="pagination-range" aria-live="polite">
+          {t("pager.range", { from, to, total })}
+        </span>
+      </div>
+      <div className="pagination-right">
+        <span className="pagination-range">{t("pager.page", { page, pages })}</span>
+        <button
+          type="button"
+          className="btn btn-ghost icon-btn"
+          aria-label={t("pager.prev")}
+          title={t("pager.prev")}
+          disabled={page <= 1}
+          onClick={() => pager.setPage(page - 1)}
+        >
+          <Icon name="chevronLeft" size={16} />
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost icon-btn"
+          aria-label={t("pager.next")}
+          title={t("pager.next")}
+          disabled={page >= pages}
+          onClick={() => pager.setPage(page + 1)}
+          data-testid="pager-next"
+        >
+          <Icon name="chevronRight" size={16} />
+        </button>
+      </div>
+    </nav>
+  );
 }
 
 export function ConfidenceBar({ value, label }: { value: number | undefined | null; label?: string }) {
@@ -305,7 +424,11 @@ export function Dialog({
     if (open && !d.open) {
       const prev = document.activeElement as HTMLElement | null;
       d.showModal();
-      return () => prev?.focus?.();
+      return () => {
+        // Сначала закрыть модальный диалог (пока он открыт, остальная страница инертна), затем вернуть фокус.
+        if (d.open) d.close();
+        prev?.focus?.();
+      };
     }
     if (!open && d.open) d.close();
   }, [open]);

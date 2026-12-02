@@ -1,0 +1,57 @@
+# Развёртывание проекта из Git: clone (или fetch + reset того же репозитория) в /opt/admintwin/projects/<name>
+# и docker compose up -d --build. Это запуск стороннего кода на сервере, поэтому: любой https-адрес допускается
+# только при согласовании человеком (не standard, без autonomous), в maintenance window; приватные
+# репозитории с учётными данными этим runbook не поддерживаются (в URL нет userinfo).
+id: app.project.deploy
+version: 1.0.0
+title: Развёртывание проекта из Git (docker compose)
+risk: medium
+change_type_default: normal
+scope:
+  - asset_type: linux_host
+  - asset_type: vm
+  - asset_type: docker_host
+modes_allowed: [operator]
+parameters:
+  repo_url:
+    type: string
+    max_length: 300
+    pattern: '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)+/?$'
+  branch:
+    type: string
+    max_length: 100
+    default: main
+    pattern: '^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$'
+  name:
+    type: string
+    max_length: 63
+    pattern: '^[a-z0-9][a-z0-9_-]{0,62}$'
+preflight:
+  - check: asset_verified
+  - check: environment_matches_policy
+  - check: legal_hold_absent
+  - check: no_active_investigation
+  - check: maintenance_window_ok
+  - check: unit_active
+    args: {unit: docker.service}
+  - check: disk_usage_below
+    args: {percent: 85}
+execute:
+  engine: builtin
+  action: project_deploy
+  timeout_s: 1800
+post_check:
+  - check: compose_project_running
+  - check: health_endpoint_ok
+    if_defined: true
+rollback: none
+compensation:
+  - action: notify_service_owner
+  - action: escalate_incident_severity
+    when: post_check_failed
+side_effects: [third_party_code_executed_on_host, images_built_or_pulled, ports_published_by_compose, files_written_to_opt_admintwin_projects]
+rate_limit: 5/day/asset
+owner: platform-team
+certified_by: [tenant_admin]
+tests:
+  - connectors/linux/install_test.go

@@ -28,6 +28,11 @@ admintwin-eval-gate = "admintwin_ai.evals.gate:main"
 admintwin-llm-compat = "admintwin_ai.providers.compat_check:main"
 
 [project.optional-dependencies]
+# Подписочный канал Claude (Claude Agent SDK со встроенным Claude Code CLI); Codex CLI
+# ставится отдельно (npm i -g @openai/codex). Release gate ADR-007.
+subscription = [
+  "claude-agent-sdk>=0.2,<0.3",
+]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",

@@ -43,11 +43,7 @@ function IncidentView({ inc, reload }: { inc: Incident; reload: () => void }) {
             <span className="small muted">{fmtDate(inc.created_at)}</span>
           </span>
         }
-        actions={
-          <Link className="btn" href="/incidents">
-            {t("common.back")}
-          </Link>
-        }
+        back={{ href: "/incidents", label: t("nav.incidents") }}
       />
       <div className="stack">
         <div className="grid grid-2">

@@ -115,6 +115,32 @@ func (s *Infra) DiskUsagePercent(_, asset string) (float64, error) {
 
 func (s *Infra) LogWritersHealthy(_, _ string) (bool, error) { return true, nil }
 
+// Факты установки и развёртывания (gateway.InstallFacts): состояние, записанное движком симулятора.
+
+func (s *Infra) PackageInstalled(_, asset, pkg string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running[key(asset, "pkg:"+pkg)], nil
+}
+
+func (s *Infra) PackagesConsistent(_, asset string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.faults[asset] != FaultPostCheckFail, nil
+}
+
+func (s *Infra) DockerContainerRunning(_, asset, name string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running[key(asset, "ctr:"+name)], nil
+}
+
+func (s *Infra) ComposeProjectRunning(_, asset, project string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running[key(asset, "compose:"+project)], nil
+}
+
 func (s *Infra) HealthOK(_, asset, _ string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -195,6 +221,30 @@ func (e engine) Execute(ctx context.Context, r gateway.EngineRequest) (gateway.E
 		s.restarts[key(r.AssetID, unit)] = append(s.restarts[key(r.AssetID, unit)], time.Now())
 		s.running[key(r.AssetID, unit)] = fault != FaultPostCheckFail
 		return gateway.EngineResult{Stdout: "restarted " + unit}, nil
+	case "apt_install":
+		pkg := fmt.Sprint(r.Params["package"])
+		if r.DryRun {
+			return gateway.EngineResult{Stdout: "dry-run: would install " + pkg}, nil
+		}
+		s.running[key(r.AssetID, "pkg:"+pkg)] = fault != FaultPostCheckFail
+		return gateway.EngineResult{Stdout: "installed " + pkg}, nil
+	case "apt_upgrade":
+		if r.DryRun {
+			return gateway.EngineResult{Stdout: "dry-run: 3 package(s) would be upgraded"}, nil
+		}
+		return gateway.EngineResult{Stdout: "upgraded 3 package(s)"}, nil
+	case "docker_install":
+		s.running[key(r.AssetID, "pkg:docker.io")] = fault != FaultPostCheckFail
+		s.running[key(r.AssetID, "docker.service")] = fault != FaultPostCheckFail
+		return gateway.EngineResult{Stdout: "docker installed, docker.service enabled"}, nil
+	case "docker_run":
+		name := fmt.Sprint(r.Params["name"])
+		s.running[key(r.AssetID, "ctr:"+name)] = fault != FaultPostCheckFail
+		return gateway.EngineResult{Stdout: "container " + name + " started from " + fmt.Sprint(r.Params["image"])}, nil
+	case "project_deploy":
+		name := fmt.Sprint(r.Params["name"])
+		s.running[key(r.AssetID, "compose:"+name)] = fault != FaultPostCheckFail
+		return gateway.EngineResult{Stdout: "project " + name + " deployed from " + fmt.Sprint(r.Params["repo_url"])}, nil
 	case "logs_rotate_cleanup":
 		freed := 12.5
 		if r.DryRun {

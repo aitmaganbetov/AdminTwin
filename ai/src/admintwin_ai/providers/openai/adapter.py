@@ -10,8 +10,9 @@ from admintwin_ai.errors import ProviderConfigError
 from admintwin_ai.providers.base import ConnectionMode, ProviderCapabilities
 from admintwin_ai.providers.openai_compat import OpenAICompatibleProvider
 
-#: supported_capabilities по режимам. Подписка ChatGPT/Codex (Codex CLI/SDK)
-#: не даёт единого tool-calling формата и закрыта release gate ADR-007.
+#: supported_capabilities по режимам. Подписка ChatGPT/Codex (Codex CLI, release gate
+#: ADR-007): tool-calling и structured output эмулируются текстовым протоколом
+#: (providers/subscription.py), embeddings нет.
 #: max_context = 0: зависит от модели и задаётся в Model Profile.
 OPENAI_MODE_CAPABILITIES: dict[ConnectionMode, ProviderCapabilities] = {
     ConnectionMode.API_KEY: ProviderCapabilities(
@@ -22,8 +23,8 @@ OPENAI_MODE_CAPABILITIES: dict[ConnectionMode, ProviderCapabilities] = {
         max_context=0,
     ),
     ConnectionMode.SUBSCRIPTION: ProviderCapabilities(
-        tool_calling=False,
-        structured_output=False,
+        tool_calling=True,
+        structured_output=True,
         streaming=True,
         embeddings=False,
         max_context=0,

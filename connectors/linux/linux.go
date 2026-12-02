@@ -47,8 +47,10 @@ type Options struct {
 	LogDirectories []string
 	// RestartUnits — allowlist служб (по умолчанию enum runbook linux.service.restart).
 	RestartUnits []string
-	JournalLines int // строк recent_log (≤ 50 по контракту)
-	Now          func() time.Time
+	// InstallPackages — allowlist пакетов apt (по умолчанию enum runbook linux.package.install).
+	InstallPackages []string
+	JournalLines    int // строк recent_log (≤ 50 по контракту)
+	Now             func() time.Time
 }
 
 func (o Options) withDefaults() Options {
@@ -63,6 +65,9 @@ func (o Options) withDefaults() Options {
 	}
 	if len(o.RestartUnits) == 0 {
 		o.RestartUnits = DefaultRestartUnits
+	}
+	if len(o.InstallPackages) == 0 {
+		o.InstallPackages = DefaultInstallPackages
 	}
 	if o.JournalLines <= 0 || o.JournalLines > 50 {
 		o.JournalLines = 50

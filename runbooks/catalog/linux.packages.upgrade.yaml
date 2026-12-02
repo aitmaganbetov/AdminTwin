@@ -1,0 +1,40 @@
+# Установка обновлений пакетов (apt-get upgrade, без dist-upgrade: новые пакеты не ставятся, старые не удаляются).
+# Средний риск: обновление перезапускает службы, поэтому только в maintenance window и после согласования.
+id: linux.packages.upgrade
+version: 1.0.0
+title: Установка обновлений пакетов
+risk: medium
+change_type_default: normal
+scope:
+  - asset_type: linux_host
+  - asset_type: vm
+modes_allowed: [operator]
+parameters: {}
+preflight:
+  - check: asset_verified
+  - check: environment_matches_policy
+  - check: legal_hold_absent
+  - check: no_active_investigation
+  - check: maintenance_window_ok
+  - check: disk_usage_below
+    args: {percent: 90}
+execute:
+  engine: builtin
+  action: apt_upgrade          # apt-get update; apt-get -y -o Dpkg::Options::=--force-confold upgrade
+  timeout_s: 1800
+  supports_dry_run: true       # dry-run: apt-get -s upgrade — список обновляемых пакетов
+post_check:
+  - check: packages_consistent
+  - check: health_endpoint_ok
+    if_defined: true
+rollback: none
+compensation:
+  - action: notify_service_owner
+  - action: escalate_incident_severity
+    when: post_check_failed
+side_effects: [packages_upgraded, services_restarted_by_package_scripts, kernel_update_may_require_reboot]
+rate_limit: 1/day/asset
+owner: platform-team
+certified_by: [tenant_admin]
+tests:
+  - connectors/linux/install_test.go

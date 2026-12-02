@@ -115,7 +115,7 @@ func (c *Connector) config(conn *inventory.Connection, cred gateway.Credential) 
 		if sn == "" {
 			sn = conn.Address
 		}
-		tc, err := common.TLSConfig(common.TLSOptions{ServerName: sn, SkipVerify: conn.TLSSkipVerify, Component: "postgres", Address: conn.Address}, cred, c.o.Logger)
+		tc, err := common.TLSConfig(common.TLSOptions{ServerName: sn, SkipVerify: conn.TLSSkipVerify, PinSHA256: conn.TLSFingerprint, Component: "postgres", Address: conn.Address}, cred, c.o.Logger)
 		if err != nil {
 			return nil, err
 		}
@@ -374,7 +374,7 @@ type collector struct{ c *Connector }
 func (collector) Method() string { return Method }
 
 func (k collector) Collect(ctx context.Context, t discovery.Target, cred discovery.Credential) (discovery.Observation, error) {
-	conn := &inventory.Connection{Method: Method, Address: t.Address, Port: t.Port, CredentialRef: t.CredentialRef, TLSServerName: t.TLSServerName}
+	conn := &inventory.Connection{Method: Method, Address: t.Address, Port: t.Port, CredentialRef: t.CredentialRef, TLSServerName: t.TLSServerName, TLSFingerprint: t.TLSFingerprint}
 	a := inventory.Asset{TenantID: t.TenantID, Type: "database", Source: "discovery", Reachability: "reachable", Connection: conn, Objects: map[string][]string{}}
 	obs := discovery.Observation{Confidence: 0.9}
 	err := k.c.with(ctx, conn, common.FromDiscovery(cred), func(ctx context.Context, pc *pgx.Conn) error {

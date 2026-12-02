@@ -27,6 +27,9 @@ const PATHS: Record<string, string> = {
   lock: "M6 11h12v10H6zM8 11V7a4 4 0 1 1 8 0v4",
   plug: "M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4",
   money: "M3 6h18v12H3zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  arrowLeft: "M19 12H5M11 6l-6 6 6 6",
+  chevronLeft: "M15 6l-6 6 6 6",
+  chevronRight: "M9 6l6 6-6 6",
 };
 
 export type IconName = keyof typeof PATHS;
@@ -41,7 +44,7 @@ export function Icon({ name, size = 18, className, label }: { name: IconName | s
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.8}
+      strokeWidth={1.6}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden={label ? undefined : true}

@@ -30,17 +30,24 @@ func (s *PGStore) ctx() (context.Context, context.CancelFunc) {
 
 const assetCols = `id, tenant_id, name, type, coalesce(environment,''), coalesce(ring,''), service_tier, coalesce(criticality,''),
 	coalesce(data_class,''), legal_hold, coalesce(owner,''), verified, reachability, active_investigation,
-	coalesce(health_endpoint,''), objects, protected, connection, source`
+	coalesce(health_endpoint,''), objects, protected, connection, source, attributes`
 
 func scanAsset(row pgx.Row) (*Asset, error) {
 	var a Asset
 	var tier *int16
 	var objects []byte
 	var conn []byte
+	var extra []byte
 	if err := row.Scan(&a.ID, &a.TenantID, &a.Name, &a.Type, &a.Environment, &a.Ring, &tier, &a.Criticality,
 		&a.DataClass, &a.LegalHold, &a.Owner, &a.Verified, &a.Reachability, &a.ActiveInvestigation,
-		&a.HealthEndpoint, &objects, &a.Protected, &conn, &a.Source); err != nil {
+		&a.HealthEndpoint, &objects, &a.Protected, &conn, &a.Source, &extra); err != nil {
 		return nil, err
+	}
+	if len(extra) > 0 {
+		var x assetExtra
+		if json.Unmarshal(extra, &x) == nil {
+			a.Attributes, a.Sources, a.Health, a.Access = x.Attributes, x.Sources, x.Health, x.Access
+		}
 	}
 	if tier != nil {
 		t := int(*tier)
@@ -54,6 +61,15 @@ func scanAsset(row pgx.Row) (*Asset, error) {
 		_ = json.Unmarshal(conn, a.Connection)
 	}
 	return &a, nil
+}
+
+// assetExtra — содержимое колонки assets.attributes (jsonb): несекретные атрибуты источника,
+// источники обнаружения и состояние связи.
+type assetExtra struct {
+	Attributes map[string]string `json:"attributes,omitempty"`
+	Sources    []SourceRef       `json:"sources,omitempty"`
+	Health     *ConnHealth       `json:"health,omitempty"`
+	Access     []Connection      `json:"access,omitempty"`
 }
 
 func nullStr(s string) any {
@@ -88,17 +104,19 @@ func (s *PGStore) Put(a Asset) error {
 	if a.Protected == nil {
 		a.Protected = []string{}
 	}
+	extra, _ := json.Marshal(assetExtra{Attributes: a.Attributes, Sources: a.Sources, Health: a.Health, Access: a.Access})
 	return s.DB.WithTenant(ctx, a.TenantID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `INSERT INTO assets (id, tenant_id, name, type, environment, ring, service_tier, criticality, data_class,
-			legal_hold, owner, verified, reachability, active_investigation, health_endpoint, objects, protected, connection, source)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+			legal_hold, owner, verified, reachability, active_investigation, health_endpoint, objects, protected, connection, source, attributes)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 			ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, type=EXCLUDED.type, environment=EXCLUDED.environment, ring=EXCLUDED.ring,
 			service_tier=EXCLUDED.service_tier, criticality=EXCLUDED.criticality, data_class=EXCLUDED.data_class,
 			legal_hold=EXCLUDED.legal_hold, owner=EXCLUDED.owner, verified=EXCLUDED.verified, reachability=EXCLUDED.reachability,
 			active_investigation=EXCLUDED.active_investigation, health_endpoint=EXCLUDED.health_endpoint, objects=EXCLUDED.objects,
-			protected=EXCLUDED.protected, connection=EXCLUDED.connection, source=EXCLUDED.source`,
+			protected=EXCLUDED.protected, connection=EXCLUDED.connection, source=EXCLUDED.source, attributes=EXCLUDED.attributes,
+			updated_at=now()`,
 			a.ID, a.TenantID, a.Name, a.Type, nullStr(a.Environment), nullStr(a.Ring), tier, nullStr(a.Criticality), nullStr(a.DataClass),
-			a.LegalHold, nullStr(a.Owner), a.Verified, reach, a.ActiveInvestigation, nullStr(a.HealthEndpoint), objects, a.Protected, conn, src)
+			a.LegalHold, nullStr(a.Owner), a.Verified, reach, a.ActiveInvestigation, nullStr(a.HealthEndpoint), objects, a.Protected, conn, src, extra)
 		return err
 	})
 }

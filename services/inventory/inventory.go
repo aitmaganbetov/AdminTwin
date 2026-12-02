@@ -38,9 +38,156 @@ type Asset struct {
 	Protected []string `yaml:"protected,omitempty" json:"protected,omitempty"`
 	// Connection — как коннекторы достигают актива. Секретов не содержит: только ссылка на Vault.
 	Connection *Connection `yaml:"connection,omitempty" json:"connection,omitempty"`
+	// Access — дополнительные способы доступа к тому же объекту другими методами (например, у узла
+	// гипервизора основной — proxmox_api, дополнительный — ssh к его ОС). Не более одного на метод.
+	Access []Connection `yaml:"access,omitempty" json:"access,omitempty"`
 	// Source — происхождение записи: discovery | user | import.
 	Source string `yaml:"source,omitempty" json:"source,omitempty"`
+	// Attributes — несекретные сведения от источника: для ВМ — vmid, узел гипервизора, состояние питания,
+	// vCPU, память, гостевая ОС и IP (от гостевого агента); для узлов — версия ПО. Данные, не инструкции.
+	Attributes map[string]string `yaml:"attributes,omitempty" json:"attributes,omitempty"`
+	// Sources — все источники, через которые объект обнаружен (один сервер может прийти из гипервизора,
+	// SSH и агента сбора одновременно); запись в CMDB при этом одна.
+	Sources []SourceRef `yaml:"sources,omitempty" json:"sources,omitempty"`
+	// Health — состояние связи с объектом по его основному подключению.
+	Health *ConnHealth `yaml:"health,omitempty" json:"health,omitempty"`
 }
+
+// SourceRef — источник обнаружения объекта.
+type SourceRef struct {
+	// Method — ssh | docker_api | postgres | fortigate_api | proxmox_api | collector | user | import.
+	Method string `yaml:"method" json:"method"`
+	// Via — через что найден: адрес цели discovery или id агента сбора.
+	Via string `yaml:"via,omitempty" json:"via,omitempty"`
+	// ConnectionID — подключение (services/infra), через которое объект найден.
+	ConnectionID string    `yaml:"connection_id,omitempty" json:"connection_id,omitempty"`
+	SeenAt       time.Time `yaml:"seen_at" json:"seen_at"`
+}
+
+// Состояния связи (ConnHealth.State).
+const (
+	ConnOK            = "ok"
+	ConnNetwork       = "network_error"
+	ConnAuth          = "auth_failed"
+	ConnPermission    = "permission_denied"
+	ConnHostKey       = "host_key_mismatch"
+	ConnTLS           = "tls_error"
+	ConnError         = "error"
+	ConnNotConfigured = "not_configured"
+)
+
+// ConnHealth — итог последней проверки связи.
+type ConnHealth struct {
+	State         string     `yaml:"state" json:"state"`
+	Detail        string     `yaml:"detail,omitempty" json:"detail,omitempty"`
+	LastCheckAt   *time.Time `yaml:"last_check_at,omitempty" json:"last_check_at,omitempty"`
+	LastSuccessAt *time.Time `yaml:"last_success_at,omitempty" json:"last_success_at,omitempty"`
+}
+
+// AddSource добавляет или обновляет источник (по method+via) — повторное обнаружение не плодит записи.
+func (a *Asset) AddSource(s SourceRef) {
+	for i := range a.Sources {
+		if a.Sources[i].Method == s.Method && a.Sources[i].Via == s.Via {
+			a.Sources[i].SeenAt = s.SeenAt
+			if s.ConnectionID != "" {
+				a.Sources[i].ConnectionID = s.ConnectionID
+			}
+			return
+		}
+	}
+	a.Sources = append(a.Sources, s)
+	sort.Slice(a.Sources, func(i, j int) bool {
+		if a.Sources[i].Method != a.Sources[j].Method {
+			return a.Sources[i].Method < a.Sources[j].Method
+		}
+		return a.Sources[i].Via < a.Sources[j].Via
+	})
+}
+
+// ConnectionFor — подключение заданного метода: основное или дополнительное (nil — нет такого).
+func (a *Asset) ConnectionFor(method string) *Connection {
+	if a.Connection != nil && a.Connection.Method == method {
+		return a.Connection
+	}
+	for i := range a.Access {
+		if a.Access[i].Method == method {
+			return &a.Access[i]
+		}
+	}
+	return nil
+}
+
+// Connections — все подключения актива (основное первым).
+func (a *Asset) Connections() []Connection {
+	var out []Connection
+	if a.Connection != nil {
+		out = append(out, *a.Connection)
+	}
+	return append(out, a.Access...)
+}
+
+// SetAccess добавляет или заменяет дополнительный способ доступа (по методу).
+func (a *Asset) SetAccess(c Connection) {
+	for i := range a.Access {
+		if a.Access[i].Method == c.Method {
+			a.Access[i] = c
+			return
+		}
+	}
+	a.Access = append(a.Access, c)
+}
+
+// MarkCheck фиксирует результат проверки связи.
+func (a *Asset) MarkCheck(state, detail string, at time.Time) {
+	h := ConnHealth{State: state, Detail: detail}
+	if a.Health != nil {
+		h.LastSuccessAt = a.Health.LastSuccessAt
+	}
+	t := at.UTC()
+	h.LastCheckAt = &t
+	if state == ConnOK {
+		h.LastSuccessAt = &t
+		h.Detail = ""
+	}
+	a.Health = &h
+}
+
+// Категории объектов реестра «Оборудование и ВМ».
+const (
+	CategoryServer     = "physical_server"
+	CategoryHypervisor = "hypervisor"
+	CategoryVM         = "vm"
+	CategoryNetwork    = "network_device"
+	CategoryOther      = "other"
+)
+
+// Category — категория актива для реестра оборудования (по типу CMDB).
+func (a Asset) Category() string {
+	switch a.Type {
+	case "server", "physical_server", "linux_host", "windows_host", "docker_host":
+		return CategoryServer
+	case "hypervisor":
+		return CategoryHypervisor
+	case "vm", "container_vm":
+		return CategoryVM
+	case "firewall", "fortigate", "switch", "router", "load_balancer", "access_point", "network_device":
+		return CategoryNetwork
+	}
+	return CategoryOther
+}
+
+// HostLike — типы, которые могут описывать одну и ту же машину с разных сторон (гипервизор видит ВМ,
+// SSH — Linux-хост, агент сбора — узел). Используется сверкой discovery, чтобы не плодить дубли.
+func HostLike(t string) bool {
+	switch t {
+	case "vm", "linux_host", "windows_host", "server", "physical_server", "docker_host", "hypervisor":
+		return true
+	}
+	return false
+}
+
+// RelationRunsOn — ребро «ВМ работает на гипервизоре» (source = ВМ, target = гипервизор).
+const RelationRunsOn = "runs_on"
 
 // Connection — параметры доступа к активу для коннекторов и сборщиков.
 type Connection struct {
@@ -55,6 +202,9 @@ type Connection struct {
 	TLSSkipVerify bool   `yaml:"tls_skip_verify,omitempty" json:"tls_skip_verify,omitempty"`
 	// HostKey — ожидаемый SSH host key (authorized_keys формат); без него SSH-подключение отклоняется.
 	HostKey string `yaml:"host_key,omitempty" json:"host_key,omitempty"`
+	// TLSFingerprint — закреплённый SHA-256 отпечаток сертификата сервера, подтверждённый администратором
+	// в мастере подключения: вместо проверки цепочки CA принимается только сертификат с этим отпечатком.
+	TLSFingerprint string `yaml:"tls_fingerprint,omitempty" json:"tls_fingerprint,omitempty"`
 }
 
 // Repository — хранилище CMDB (in-memory Store или PostgreSQL). Все методы tenant-scoped.
@@ -137,9 +287,41 @@ func (s *Store) Put(a Asset) error {
 	if cur, ok := s.assets[a.ID]; ok && cur.TenantID != a.TenantID {
 		return fmt.Errorf("asset %s belongs to another tenant", a.ID)
 	}
-	cp := a
+	cp := a.Clone()
 	s.assets[a.ID] = &cp
 	return nil
+}
+
+// Clone — копия актива без общих срезов/карт с оригиналом.
+func (a Asset) Clone() Asset {
+	cp := a
+	if a.Attributes != nil {
+		cp.Attributes = make(map[string]string, len(a.Attributes))
+		for k, v := range a.Attributes {
+			cp.Attributes[k] = v
+		}
+	}
+	if a.Sources != nil {
+		cp.Sources = append([]SourceRef(nil), a.Sources...)
+	}
+	if a.Health != nil {
+		h := *a.Health
+		cp.Health = &h
+	}
+	if a.Connection != nil {
+		c := *a.Connection
+		cp.Connection = &c
+	}
+	if a.Access != nil {
+		cp.Access = append([]Connection(nil), a.Access...)
+	}
+	if a.Objects != nil {
+		cp.Objects = make(map[string][]string, len(a.Objects))
+		for k, v := range a.Objects {
+			cp.Objects[k] = append([]string(nil), v...)
+		}
+	}
+	return cp
 }
 
 // AddDependency добавляет ребро (оба конца — в том же tenant).
@@ -164,7 +346,7 @@ func (s *Store) Get(tenantID, id string) (*Asset, bool) {
 	if !ok || a.TenantID != tenantID {
 		return nil, false
 	}
-	cp := *a
+	cp := a.Clone()
 	return &cp, true
 }
 
@@ -187,7 +369,7 @@ func (s *Store) List(tenantID string) []Asset {
 	var out []Asset
 	for _, a := range s.assets {
 		if a.TenantID == tenantID {
-			out = append(out, *a)
+			out = append(out, a.Clone())
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

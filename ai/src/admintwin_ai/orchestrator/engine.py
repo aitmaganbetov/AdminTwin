@@ -55,8 +55,9 @@ from admintwin_ai.orchestrator.commander import (
     IncidentContext,
     Resolution,
     Selection,
+    SelectionReason,
 )
-from admintwin_ai.orchestrator.context import alert_from_text, infer_alert_type
+from admintwin_ai.orchestrator.context import alert_from_text, infer_alert_type, infer_intent
 from admintwin_ai.orchestrator.core_client import CoreClient
 from admintwin_ai.orchestrator.costs import CostTrackingSink
 from admintwin_ai.orchestrator.findings import (
@@ -80,6 +81,25 @@ from admintwin_ai.tools.registry import ToolKind, ToolRegistry
 from admintwin_ai.tools.wrapping import wrap_untrusted
 
 log = logging.getLogger("admintwin.orchestrator")
+
+#: инструкция агенту для запроса сведений (intent=report): текущие значения, а не первопричина
+REPORT_INSTRUCTION = (
+    "Это запрос сведений, а не инцидент: получи запрошенные текущие значения своими read "
+    "инструментами и верни JSON findings. В summary — короткий ответ оператору с числами и "
+    "единицами (например: CPU 3%, ОЗУ 41%, диск / 62%), в facts — значения со ссылками на "
+    "evidence_id. hypotheses оставь пустым, если явной проблемы нет; если метрика недоступна у "
+    "источника — так и напиши в summary.")
+
+#: инструкция агенту для просьбы об изменении (intent=change): предложение runbook, не RCA
+CHANGE_INSTRUCTION = (
+    "Это просьба выполнить изменение, а не инцидент. Сам ты ничего не меняешь. Собери "
+    "read-инструментами сведения, нужные для параметров, и предложи РОВНО ОДИН подходящий runbook "
+    "из своего allowlist через change.propose с параметрами из запроса (не выдумывай значения: "
+    "чего нет в запросе и в данных — бери значения по умолчанию runbook или не передавай). "
+    "Если подходящего runbook нет или не хватает обязательного параметра — не вызывай "
+    "change.propose, а в summary коротко скажи, чего не хватает. В summary — что именно "
+    "предложено (runbook и параметры) и что изменение ждёт согласования человеком; "
+    "hypotheses оставь пустым.")
 
 _NS = uuid.UUID("6b1f3b5e-7a8d-4c2e-9f10-ad0000000001")
 
@@ -180,7 +200,7 @@ class Orchestrator:
         self.commander = Commander(agents, max_parallel_agents=self.settings.max_parallel_agents)
         self.manager = TaskManager(
             flows={"rca": self._rca_flow, "diagnose": self._diagnose_flow,
-                   "chat": self._chat_flow},
+                   "agent": self._agent_flow, "chat": self._chat_flow},
             on_cancel=self._on_cancel, terminal_hook=self._on_terminal,
             blocked_timeout_s=self.settings.blocked_timeout_s)
         self.sessions: dict[str, Session] = {}
@@ -429,6 +449,13 @@ class Orchestrator:
     async def _rca_flow(self, manager: TaskManager, task: Task) -> None:
         await self._investigate(task, post=True)
 
+    async def _agent_flow(self, manager: TaskManager, task: Task) -> None:
+        """Задача из вкладки агента: Commander собирает контекст выбранного объекта и передаёт
+        работу именно этому агенту (Commander как цель — полная координация по правилам)."""
+        target = str(task.context.get("target_agent") or COMMANDER_ID)
+        await self._investigate(task, post=False,
+                                forced=None if target == COMMANDER_ID else [target])
+
     async def _collect_context(self, task: Task, commander: AgentDefinition,
                                evidence: dict[str, Evidence]) -> dict[str, Any]:
         tool_ctx = ToolContext(tenant_id=task.tenant_id, agent=commander, task_id=task.id,
@@ -475,7 +502,8 @@ class Orchestrator:
                                  "(ADMINTWIN_AI_CONFIG); мониторинг работает")
         return True
 
-    async def _investigate(self, task: Task, *, post: bool) -> None:
+    async def _investigate(self, task: Task, *, post: bool,
+                           forced: list[str] | None = None) -> None:
         if self._llm_missing(task):
             return
         commander = self.agents.get(COMMANDER_ID)
@@ -484,13 +512,23 @@ class Orchestrator:
         assets = ctx_data["assets"]
         first = assets[0] if assets else {}
         hint: dict[str, Any] = dict(task.context.get("hints") or {})
+        # Запрос сведений («покажи нагрузку») — сводка значений, а не RCA; RCA инцидента — всегда
+        # диагностика (результат уходит в ядро как RCA).
+        intent = "diagnose" if post else infer_intent(
+            task.objective, incident_id=task.incident_id, explicit_alert=hint.get("alert_type"))
+        # Сводка — об объекте, не об алерте: агенты выбираются по типу актива / виду сервиса.
+        # Тип алерта из событий или слов запроса («диск» → disk_usage_high) подключал бы
+        # постороннего специалиста (DBA на хосте без PostgreSQL); он — только запасной вариант.
         alert_type, rule = infer_alert_type(hint.get("alert_type"), ctx_data["events"],
                                             task.objective)
+        fallback_alert: tuple[str | None, str] | None = None
+        if intent in ("report", "change") and alert_type is not None:
+            fallback_alert, (alert_type, rule) = (alert_type, rule), (None, "report.asset_scope")
         asset_type = hint.get("asset_type") or first.get("type")
         service_kind = hint.get("service_kind") or (first.get("tags") or {}).get("service_kind")
         task.context.update({"alert_type": alert_type, "alert_rule": rule,
                              "asset_type": asset_type, "service_kind": service_kind,
-                             "context_calls": ctx_data["context_calls"]})
+                             "context_calls": ctx_data["context_calls"], "intent": intent})
         similar = self.cases.similar(task.tenant_id, " ".join(filter(None, [
             alert_type, asset_type, task.objective])), k=self.settings.similar_k,
             exclude_incident=task.incident_id)
@@ -512,7 +550,15 @@ class Orchestrator:
                 else "production",
                 objective=task.objective or "Diagnose incident")
 
-        selection = self.commander.select_agents(incident_ctx())
+        if forced:
+            selection = Selection(agents=list(forced), reasons=[
+                SelectionReason(agent_id=a, rule="requested_by_user") for a in forced])
+        else:
+            selection = self.commander.select_agents(incident_ctx())
+            if not selection.agents and fallback_alert is not None:
+                task.context.update({"alert_type": fallback_alert[0],
+                                     "alert_rule": fallback_alert[1]})
+                selection = self.commander.select_agents(incident_ctx())
         while not selection.agents:
             answer = await self.manager.ask(
                 task, "Не удалось детерминированно выбрать профильных агентов: уточните тип "
@@ -536,7 +582,9 @@ class Orchestrator:
         self._merge(task, table, results, known, evidence)
 
         # предложение LLM о дополнительном агенте — только по правилам (одна волна)
-        suggested = sorted({a for r in results if r.findings for a in r.findings.suggested_agents})
+        # задача конкретному агенту: дополнительных агентов не подключаем (выбран специалист)
+        suggested = [] if forced else sorted({a for r in results if r.findings
+                                              for a in r.findings.suggested_agents})
         extra: list[str] = []
         for agent_id in suggested:
             verdict = self.commander.confirm_suggestion(incident_ctx(), Selection(
@@ -571,6 +619,11 @@ class Orchestrator:
                 scope = next((r.budget_scope for r in results if r.budget_scope), "")
                 self.manager.block(task, f"budget.exhausted: {scope}")
                 return
+
+        if intent in ("report", "change"):
+            task.result = self._report_payload(task, table, results, evidence, intent=intent)
+            task.hypotheses = task.result["hypotheses"]
+            return
 
         resolution = table.resolve()
         adjudication: Findings | None = None
@@ -608,7 +661,9 @@ class Orchestrator:
                 f"Контекст, собранный Commander (данные CMDB/телеметрии, недоверенные):\n"
                 f"{wrapped}\n"
                 f"Evidence контекста: {refs}.\n"
-                f"Проведи диагностику своими инструментами и верни JSON findings.")
+                + {"report": REPORT_INSTRUCTION, "change": CHANGE_INSTRUCTION}.get(
+                    str(task.context.get("intent")),
+                    "Проведи диагностику своими инструментами и верни JSON findings."))
 
     async def _dispatch_wave(self, task: Task, ictx: IncidentContext, selection: Selection,
                              context_text: str, *, post: bool) -> list[ChildResult]:
@@ -860,6 +915,41 @@ class Orchestrator:
         for f in clean.facts:
             table.add_fact(f.evidence_id, f.statement)
         return clean
+
+    def _report_payload(self, task: Task, table: HypothesisTable, results: list[ChildResult],
+                        evidence: dict[str, Evidence], *, intent: str = "report"
+                        ) -> dict[str, Any]:
+        """Итог запроса сведений: текущие значения от агентов (summary + факты с evidence).
+
+        Гипотезы, если агент их всё же вернул, сохраняются справочно, но статус и вывод от них не
+        зависят: «покажи нагрузку» — не инцидент, разрыв confidence — не неопределённость.
+        """
+        usable = [r for r in results if r.outcome == "result" and r.findings is not None]
+        parts: list[str] = []
+        for r in usable:
+            assert r.findings is not None
+            text = (r.findings.summary or r.findings.conclusion).strip()
+            if text:
+                parts.append(f"{r.agent_id}: {text}")
+        facts = [{"fact": s[:1000], "evidence_id": eid} for eid, s in table.facts
+                 if eid in evidence]
+        if not parts and facts:
+            parts.append("; ".join(f["fact"] for f in facts[:20]))
+        missing = sorted({r.agent_id for r in results if r.outcome != "result"})
+        conclusion = "\n".join(parts) or "Агенты не вернули сведений"
+        if missing:
+            conclusion += f"\nбез итогов агентов: {', '.join(missing)}"
+        hypotheses = [{"cause": h.cause, "confidence": round(h.confidence, 4),
+                       "supporting": [], "refuting": [], "next_checks": []}
+                      for h in table.ranked()]
+        return {
+            "task_id": task.id, "intent": intent,
+            "status": "completed" if parts else "uncertain",
+            "conclusion": conclusion[:4000], "facts": facts[:50], "hypotheses": hypotheses,
+            "uncertainty_check": None, "agents": list(task.agents),
+            "cost_usd": round(task.cost_usd, 6),
+            "proposed_changes": sorted({c for r in results for c in r.proposed_changes}),
+        }
 
     def _payload(self, task: Task, table: HypothesisTable, resolution: Resolution,
                  results: list[ChildResult], evidence: dict[str, Evidence],

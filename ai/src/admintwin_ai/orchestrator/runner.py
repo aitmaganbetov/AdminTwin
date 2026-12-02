@@ -246,6 +246,7 @@ class AgentRunner:
                                                      "status": result.data.get("status"),
                                                      "runbook_id": result.data.get("runbook_id")})
                 emit("tool_call", {"agent": agent.id, "tool": result.tool, "status": result.status,
+                                   "asset_id": _asset_of(call.arguments),
                                    "reason": result.reason, "evidence_id": evidence_id,
                                    "data_class": result.data_class.value if result.data_class
                                    else None, "suspected_injection": result.suspected_injection})
@@ -282,6 +283,7 @@ class AgentRunner:
                           summary=_summary(result.data), data=result.data,
                           suspected_injection=result.suspected_injection)
         emit("tool_call", {"agent": tool_ctx.agent.id, "tool": name, "status": result.status,
+                           "asset_id": _asset_of(params),
                            "reason": result.reason,
                            "evidence_id": evidence_id if ev else None,
                            "data_class": result.data_class.value if result.data_class else None,
@@ -290,6 +292,12 @@ class AgentRunner:
             emit("evidence.added", {"agent": tool_ctx.agent.id, "evidence_id": evidence_id,
                                     "tool": name, "summary": ev.summary})
         return result, ev
+
+
+def _asset_of(params: Any) -> str | None:
+    """Идентификатор объекта из параметров инструмента (только строка формата UUID)."""
+    v = params.get("asset_id") if isinstance(params, dict) else None
+    return v if isinstance(v, str) and len(v) == 36 else None
 
 
 def _exhausted_scope(check: BudgetCheck) -> str | None:

@@ -28,6 +28,8 @@ tags:
   - name: observability
   - name: incidents
   - name: discovery
+  - name: infra
+    description: Инфраструктура → Оборудование и ВМ (подключения, профили доступа, реестр, агенты сбора)
 paths:
   /api/v1/health/platform:
     get:
@@ -514,7 +516,7 @@ paths:
                     required: [address, method]
                     properties:
                       address: { type: string }
-                      method: { type: string, enum: [ssh, docker_api, postgres, fortigate_api] }
+                      method: { type: string, enum: [ssh, docker_api, postgres, fortigate_api, snmpv3] }
                       port: { type: integer }
                       credential_ref: { type: string }
                       host_key: { type: string }
@@ -605,6 +607,392 @@ paths:
       summary: Реестр агентов (M02, §5.2) — capabilities, tools, runbooks, model profile; источник — ai/agents
       responses:
         "200": { description: OK }
+  /api/v1/ai/providers:
+    get:
+      tags: [ai]
+      summary: Провайдеры LLM tenant (прокси к оркестратору) — вид, режим, состояние, offline_fake
+      responses:
+        "200": { description: OK }
+  /api/v1/ai/model-profiles:
+    get:
+      tags: [ai]
+      summary: Model profiles, доступные tenant (подписки других tenants не показываются)
+      responses:
+        "200": { description: OK }
+  /api/v1/ai/usage:
+    get:
+      tags: [ai]
+      summary: Расход AI tenant по провайдерам (стоимость, токены)
+      responses:
+        "200": { description: OK }
+  /api/v1/ai/subscriptions:
+    get:
+      tags: [ai]
+      summary: Подписки AI-провайдеров tenant (Claude, ChatGPT/Codex) — состояние, без секретов
+      responses:
+        "200": { description: OK }
+  /api/v1/ai/subscriptions/{kind}:
+    put:
+      tags: [ai]
+      summary: Подключить подписку (только Tenant Admin, §6.8)
+      description: >-
+        credential — OAuth-токен `claude setup-token` (kind=claude) или содержимое ~/.codex/auth.json (kind=openai).
+        Проверяется пробным запросом; хранится только в оркестраторе, в ответах — подсказка «…abcd».
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [claude, openai] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential]
+              properties:
+                credential: { type: string, writeOnly: true }
+                model: { type: string }
+                effort: { type: string, enum: [low, medium, high, max] }
+      responses:
+        "200": { description: OK }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [ai]
+      summary: Отключить подписку (только Tenant Admin)
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [claude, openai] } }
+      responses:
+        "200": { description: OK }
+        "403": { $ref: "#/components/responses/Problem" }
+  /api/v1/ai/subscriptions/{kind}/test:
+    post:
+      tags: [ai]
+      summary: Пробный запрос через подключённую подписку (только Tenant Admin)
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [claude, openai] } }
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/ai/subscriptions/{kind}/login:
+    post:
+      tags: [ai]
+      summary: Начать вход в подписку из панели (только Tenant Admin)
+      description: >-
+        Оркестратор запускает штатный вход CLI (`claude auth login` / `codex login --device-auth`) в каталоге
+        tenant и возвращает ссылку для браузера админа: для kind=openai — с одноразовым кодом (user_code),
+        для kind=claude — needs_code=true (код со страницы после входа передаётся в /login/code). Учётные
+        данные CLI остаются в оркестраторе. Вход действует 15 минут.
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [claude, openai] } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: { type: string }
+                effort: { type: string, enum: [low, medium, high, max] }
+      responses:
+        "200": { description: "Состояние входа: status=pending, url, user_code, needs_code, expires_at" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "502": { $ref: "#/components/responses/Problem" }
+    get:
+      tags: [ai]
+      summary: Состояние входа (pending → connected | failed | expired); по завершении подписка подключается и проверяется
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [claude, openai] } }
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [ai]
+      summary: Отменить незавершённый вход
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [claude, openai] } }
+      responses:
+        "200": { description: OK }
+  /api/v1/ai/subscriptions/{kind}/login/code:
+    post:
+      tags: [ai]
+      summary: "Claude: передать в CLI код, показанный после входа (формат «…#…»)"
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [claude, openai] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, writeOnly: true }
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/agents/{id}/workspace:
+    get:
+      tags: [ai]
+      summary: Рабочая вкладка агента — назначение, объекты и разрешённые операции, вычисленные на backend
+      description: >-
+        Объекты — пересечение прав пользователя (роль, область Engineer), области агента (routing.asset_types)
+        и возможностей коннектора (read tool требует подключения своего метода; runbook — типа актива и
+        подключения движка). asset_id — выбранный объект (404, если он не виден пользователю или вне области агента).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: asset_id, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AgentWorkspace" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/agents/{id}/tasks:
+    get:
+      tags: [ai]
+      summary: История задач агента (опционально — по объекту)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: asset_id, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [ai]
+      summary: Задача агенту по выбранному объекту (контекст содержит идентификатор объекта)
+      description: >-
+        Объект проверяется на backend; профильному агенту объект обязателен, Commander — по желанию.
+        Изменения агент только предлагает: change.propose → Change → Policy → Approval → Gateway → Audit.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [objective]
+              additionalProperties: false
+              properties:
+                asset_id: { type: string, format: uuid }
+                objective: { type: string, minLength: 1, maxLength: 4000 }
+      responses:
+        "202": { description: "Задача создана в оркестраторе (task_id, status)" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/assets/{id}/agent-tasks:
+    get:
+      tags: [ai]
+      summary: История задач агентов по объекту (из карточки объекта)
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/catalog:
+    get:
+      tags: [infra]
+      summary: Типы объектов, способы подключения и варианты аутентификации с доступностью в этой сборке
+      responses:
+        "200": { description: OK }
+  /api/v1/infra/profiles:
+    get:
+      tags: [infra]
+      summary: Профили доступа (метаданные; секретов нет)
+      responses:
+        "200": { description: OK }
+    post:
+      tags: [infra]
+      summary: Создать профиль доступа — секрет записывается в Vault/OpenBao (KV v2), в ответе только ссылка
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, kind]
+              properties:
+                name: { type: string }
+                kind: { type: string, enum: [ssh_password, ssh_key, proxmox_token, proxmox_password, fortigate_token, postgres_password, docker_tls, winrm_password, snmpv3_usm] }
+                username: { type: string }
+                password: { type: string, format: password, writeOnly: true }
+                private_key: { type: string, format: password, writeOnly: true }
+                passphrase: { type: string, format: password, writeOnly: true }
+                token: { type: string, format: password, writeOnly: true }
+                ca_cert: { type: string }
+                client_cert: { type: string }
+                client_key: { type: string, format: password, writeOnly: true }
+                auth_password: { type: string, format: password, writeOnly: true, minLength: 8, description: "SNMPv3 USM (snmpv3_usm)" }
+                priv_password: { type: string, format: password, writeOnly: true, minLength: 8, description: "SNMPv3 USM (snmpv3_usm)" }
+                auth_protocol: { type: string, enum: [SHA, SHA-256, SHA-384, SHA-512], default: SHA-256, description: "SNMPv3 USM; MD5 не поддерживается" }
+                priv_protocol: { type: string, enum: [AES-128, AES-192, AES-256, AES-192-C, AES-256-C], default: AES-128, description: "SNMPv3 USM; -C — расширение ключа Reeder (Cisco); DES не поддерживается" }
+                context_name: { type: string, maxLength: 64, description: "SNMPv3 contextName (необязательно)" }
+                execution: { type: boolean, description: "Учётка годится и для исполнения согласованных runbook" }
+      responses:
+        "201": { description: Профиль создан }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/profiles/{id}:
+    delete:
+      tags: [infra]
+      summary: Удалить профиль и секрет
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Удалён }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/connections/test:
+    post:
+      tags: [infra]
+      summary: Проверка связи реальным запросом коннектора и предварительный список объектов (без записи в CMDB)
+      description: >-
+        Для SSH без подтверждённого ключа хоста возвращает status=host_key_required и отпечаток (учётка не отправляется).
+        Для HTTPS-коннекторов (proxmox_api, fortigate_api) при недоверенном или изменившемся сертификате —
+        status=certificate_required, certificate (fingerprint, subject, issuer, срок, имена) и pin_mismatch;
+        после сверки отпечатка его передают в tls_fingerprint.
+        Ошибки классифицируются — network_error | auth_failed | permission_denied | host_key_mismatch | tls_error | error.
+        Цель проверяется по Scope Document (вне scope — 403 policy-denied).
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ConnInput" } } } }
+      responses:
+        "200": { description: Результат проверки }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/connections:
+    get:
+      tags: [infra]
+      summary: Подключения tenant
+      responses:
+        "200": { description: OK }
+    post:
+      tags: [infra]
+      summary: Сохранить подключение и запустить discovery
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ConnInput" } } } }
+      responses:
+        "202": { description: "{connection, job}" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/connections/{id}:
+    get:
+      tags: [infra]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+    put:
+      tags: [infra]
+      summary: Исправить параметры подключения (адрес, порт, профиль, ключ хоста, TLS)
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ConnInput" } } } }
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [infra]
+      summary: Удалить подключение (только Tenant Admin)
+      description: >-
+        Объекты остаются в реестре; с активов снимается учётка этого подключения (адрес и способ доступа
+        сохраняются). Повторное подключение к тому же адресу задаёт учётку как при первом обнаружении — без
+        подтверждения вторым администратором. Профиль доступа и его секрет не удаляются.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Удалено }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/connections/{id}/discover:
+    post:
+      tags: [infra]
+      summary: Повторное обнаружение — обновляет существующие записи и связи, дубли не создаются
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "202": { description: Задание discovery }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/objects:
+    get:
+      tags: [infra]
+      summary: Реестр физических серверов, гипервизоров, ВМ и сетевых устройств (видимых пользователю)
+      parameters:
+        - { name: category, in: query, schema: { type: string, enum: [physical_server, hypervisor, vm, network_device, other] } }
+        - { name: state, in: query, schema: { type: string, description: "ok | network_error | auth_failed | permission_denied | host_key_mismatch | tls_error | via_hypervisor | not_configured | problem" } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: all, in: query, schema: { type: boolean } }
+      responses:
+        "200": { description: OK }
+  /api/v1/infra/objects/{id}:
+    get:
+      tags: [infra]
+      summary: Карточка объекта — доступ через гипервизор и в гостевую ОС, ВМ гипервизора, подключения, агенты
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/objects/{id}/check:
+    post:
+      tags: [infra]
+      summary: Проверка связи зарегистрированного объекта реальным запросом коннектора
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: OK }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/objects/{id}/classification:
+    put:
+      tags: [infra]
+      summary: Подтверждение объекта человеком — атрибуты классификации, обязательные для исполнения (§8.3)
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [environment, criticality, data_class, owner]
+              properties:
+                environment: { type: string, enum: [production, staging, dev, test] }
+                criticality: { type: string, enum: [critical, high, medium, low] }
+                data_class: { type: string, enum: [public, internal, confidential, pii, secret] }
+                owner: { type: string }
+      responses:
+        "200": { description: OK }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/infra/collectors:
+    get:
+      tags: [infra]
+      summary: Агенты сбора (имя узла, версия, последняя связь) и регистрационные токены (только Tenant Admin)
+      responses:
+        "200": { description: OK }
+  /api/v1/infra/collectors/enrollment-tokens:
+    post:
+      tags: [infra]
+      summary: Одноразовый регистрационный токен агента сбора (показывается один раз) и инструкция установки
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [os]
+              properties:
+                os: { type: string, enum: [linux, windows] }
+                ttl_minutes: { type: integer, minimum: 5, maximum: 1440, default: 60 }
+      responses:
+        "201": { description: Токен и инструкция }
+        "403": { $ref: "#/components/responses/Problem" }
+  /api/v1/collectors/register:
+    post:
+      tags: [infra]
+      security: []
+      summary: Регистрация агента сбора по одноразовому токену (повторное использование — 401)
+      responses:
+        "201": { description: "Учётка агента (collector_id, collector_secret)" }
+        "401": { $ref: "#/components/responses/Problem" }
+  /api/v1/collectors/heartbeat:
+    post:
+      tags: [infra]
+      security: []
+      summary: Связь агента и метрики его узла (X-AdminTwin-Collector-ID, X-AdminTwin-Collector-Secret)
+      responses:
+        "200": { description: OK }
+        "401": { $ref: "#/components/responses/Problem" }
 components:
   securitySchemes:
     oidc:
@@ -629,6 +1017,31 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
   schemas:
+    ConnInput:
+      type: object
+      required: [object_type, method, address, profile_id, scope_id]
+      properties:
+        name: { type: string }
+        object_type: { type: string, enum: [linux_server, windows_server, hypervisor, network_device, database, docker_host] }
+        method: { type: string }
+        address: { type: string, description: IP-адрес (принадлежность диапазонам scope проверяется по IP) }
+        port: { type: integer }
+        profile_id: { type: string, format: uuid }
+        scope_id: { type: string, format: uuid }
+        host_key: { type: string, description: Подтверждённый ключ SSH-хоста (authorized_keys) }
+        tls_server_name: { type: string }
+        tls_fingerprint: { type: string, description: "SHA-256 отпечаток сертификата сервера (AA:BB:… или hex), подтверждённый администратором: заменяет проверку CA" }
+    AgentWorkspace:
+      type: object
+      properties:
+        agent: { type: object }
+        access: { type: object, properties: { can_view: { type: boolean }, can_task: { type: boolean }, reason: { type: string } } }
+        mode: { type: string }
+        objects: { type: array, items: { type: object } }
+        tools: { type: array, items: { type: object } }
+        runbooks: { type: array, items: { type: object } }
+        ai_enabled: { type: boolean }
+        selected: { type: object }
     Problem:
       type: object
       required: [type, title, status]

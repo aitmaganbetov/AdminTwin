@@ -29,7 +29,7 @@ from admintwin_ai.orchestrator.runner import CancelToken, TaskCancelledError
 
 log = logging.getLogger("admintwin.tasks")
 
-TaskKind = Literal["rca", "chat", "diagnose", "subtask", "check"]
+TaskKind = Literal["rca", "chat", "diagnose", "agent", "subtask", "check"]
 
 # состояние → тип события §7 для SSE
 _STATE_EVENT: dict[TaskState, str] = {
@@ -128,6 +128,10 @@ class TaskView(BaseModel):
     reason: str | None = None
     question: str | None = None
     agents: list[str] = Field(default_factory=list)
+    #: агент, которому пользователь поставил задачу (вкладка агента); None — общая задача
+    target_agent: str | None = None
+    #: проверки по объектам: какой агент, каким инструментом, какой объект, итог
+    checks: list[dict[str, Any]] = Field(default_factory=list)
     facts: list[dict[str, Any]] = Field(default_factory=list)
     hypotheses: list[dict[str, Any]] = Field(default_factory=list)
     cost_usd: float = 0.0
@@ -157,6 +161,7 @@ class Task:
     facts: list[dict[str, Any]] = field(default_factory=list)
     hypotheses: list[dict[str, Any]] = field(default_factory=list)
     agents: list[str] = field(default_factory=list)
+    checks: list[dict[str, Any]] = field(default_factory=list)
     cost_usd: float = 0.0
     cost_by_provider: dict[str, float] = field(default_factory=dict)
     tokens: int = 0
@@ -338,6 +343,9 @@ class TaskManager:
         payload = {"task_id": task.id, **data}
         if task.agent_id and "agent" not in payload:
             payload["agent"] = task.agent_id
+        if type_ == "tool_call" and len(task.checks) < 500:
+            task.checks.append({k: payload.get(k) for k in ("agent", "tool", "asset_id", "status",
+                                                             "evidence_id", "reason")})
         root.events.append(type_, payload)
         if root.session_id is not None and root.session_id in self.session_logs:
             self.session_logs[root.session_id].append(type_, payload)
@@ -483,7 +491,9 @@ class TaskManager:
             session_id=task.session_id, objective=task.objective,
             scope={"asset_ids": task.asset_ids}, requested_by=task.requested_by,
             created_at=task.created_at, updated_at=task.updated_at, reason=task.reason,
-            question=task.question, agents=list(task.agents), facts=list(task.facts),
+            question=task.question, agents=list(task.agents),
+            target_agent=task.context.get("target_agent"), checks=list(task.checks),
+            facts=list(task.facts),
             hypotheses=list(task.hypotheses), cost_usd=task.cost_usd,
             cost_by_provider=dict(task.cost_by_provider), tokens=task.tokens,
             result=task.result,

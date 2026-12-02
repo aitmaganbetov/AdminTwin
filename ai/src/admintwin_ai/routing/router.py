@@ -45,8 +45,12 @@ class TenantAIPolicy(BaseModel):
     mask_external: bool = True
     code_analysis_target: Literal["local", "external"] = "external"
     on_budget_exhausted: Literal["local_only", "stop"] = "stop"
-    #: подписочный канал — только Enterprise и только собственная учётная запись (§6.8)
-    subscription_allowed: bool = False
+    #: подписочный канал — только Enterprise и только собственная учётная запись (§6.8).
+    #: None — не задано политикой: разрешается, когда Tenant Admin подключил подписку в панели
+    #: (при включённом ADMINTWIN_AI_SUBSCRIPTION_ENABLED); False — запрещено политикой.
+    subscription_allowed: bool | None = None
+    #: профили подписки tenant (подключены в панели) — первыми для внешних задач
+    subscription_profiles: tuple[str, ...] = ()
 
 
 class RouteStatus(StrEnum):
@@ -153,10 +157,18 @@ class Router:
         prefer_local = req.task_class.prefers_local or (
             req.task_class is TaskClass.CODE_ANALYSIS and tenant.code_analysis_target == "local"
         )
+        subs: list[str | None] = (list(tenant.subscription_profiles)
+                                  if tenant.subscription_allowed else [])
         order: list[str | None] = (
-            [local, req.primary_profile, req.secondary_profile] if prefer_local
-            else [req.primary_profile, req.secondary_profile, local]
+            [local, *subs, req.primary_profile, req.secondary_profile] if prefer_local
+            else [*subs, req.primary_profile, req.secondary_profile, local]
         )
+        unknown = [pid for pid in order if pid is not None and pid not in self._registry]
+        if unknown:
+            # профиль агента может отсутствовать, если LLM подключены только подпиской из панели
+            reasons.append(ReasonStep(rule="availability", outcome="skip_unknown_profile",
+                                      detail=", ".join(unknown)))
+            order = [pid for pid in order if pid is None or pid in self._registry]
         reasons.append(ReasonStep(rule="task_class",
                                   outcome="local_first" if prefer_local else "external_primary",
                                   detail=req.task_class.value))

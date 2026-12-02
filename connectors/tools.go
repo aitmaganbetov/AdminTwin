@@ -67,11 +67,11 @@ type toolFunc func(ctx context.Context, a *inventory.Asset, cred gateway.Credent
 // (Tool Service отдаёт агенту только «tool backend error»; оператор видит причину в журнале, без секретов).
 func (s *Set) toolHandler(method string, fn toolFunc) toolsvc.Handler {
 	return func(ctx context.Context, c toolsvc.Call) (toolsvc.Result, error) {
-		a := c.Asset
-		if a == nil {
+		if c.Asset == nil {
 			return toolsvc.Result{}, problem.New(problem.NotFound, "asset not found")
 		}
-		if err := requireMethod(a, method); err != nil {
+		a, err := viewFor(c.Asset, method)
+		if err != nil {
 			return toolsvc.Result{}, problem.New(problem.Conflict, "asset has no %s connection configured", method)
 		}
 		cred, err := s.readOnly(ctx, a)

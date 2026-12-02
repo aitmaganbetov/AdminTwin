@@ -13,11 +13,13 @@ type Target struct {
 	TenantID string
 	Address  string // IP или hostname из разрешённого диапазона scope
 	Port     int
-	Method   string // ssh | docker_api | postgres | fortigate_api | snmpv3
+	Method   string // ssh | docker_api | postgres | fortigate_api | proxmox_api | snmpv3
 	// CredentialRef — путь в Vault; сборщик получает материал через CredentialSource, не из параметров.
 	CredentialRef string
 	HostKey       string
 	TLSServerName string
+	// TLSFingerprint — закреплённый отпечаток сертификата (SHA-256), см. inventory.Connection.
+	TLSFingerprint string
 }
 
 // Credential — материал доступа для сборщика (read-only учётная запись). Не журналируется.
@@ -29,6 +31,12 @@ type Credential struct {
 	ClientCert []byte
 	ClientKey  []byte
 	CACert     []byte
+	// SNMPv3 USM: AuthPassword/PrivPassword — секреты; протоколы и контекст — несекретные параметры профиля.
+	AuthPassword string
+	PrivPassword string
+	AuthProtocol string
+	PrivProtocol string
+	ContextName  string
 }
 
 // String не раскрывает секреты.

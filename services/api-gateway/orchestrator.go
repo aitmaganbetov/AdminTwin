@@ -36,10 +36,27 @@ func (p *OrchestratorProxy) Routes(r *httpapi.Router) {
 		{"POST", "/api/v1/chat/sessions", "/v1/chat/sessions"},
 		{"GET", "/api/v1/chat/sessions/{rest...}", "/v1/chat/sessions/"},
 		{"POST", "/api/v1/chat/sessions/{rest...}", "/v1/chat/sessions/"},
+		// «AI-провайдеры и бюджеты»: состояние провайдеров и профилей, расход, подписки tenant (§6.2 b).
+		{"GET", "/api/v1/ai/providers", "/v1/ai/providers"},
+		{"GET", "/api/v1/ai/model-profiles", "/v1/ai/model-profiles"},
+		{"GET", "/api/v1/ai/usage", "/v1/ai/usage"},
+		{"GET", "/api/v1/ai/subscriptions", "/v1/ai/subscriptions"},
+		{"PUT", "/api/v1/ai/subscriptions/{kind}", "/v1/ai/subscriptions/{kind}"},
+		{"DELETE", "/api/v1/ai/subscriptions/{kind}", "/v1/ai/subscriptions/{kind}"},
+		{"POST", "/api/v1/ai/subscriptions/{kind}/test", "/v1/ai/subscriptions/{kind}/test"},
+		// Вход в подписку штатным CLI на стороне оркестратора: ссылка (и код) для браузера админа.
+		{"POST", "/api/v1/ai/subscriptions/{kind}/login", "/v1/ai/subscriptions/{kind}/login"},
+		{"GET", "/api/v1/ai/subscriptions/{kind}/login", "/v1/ai/subscriptions/{kind}/login"},
+		{"DELETE", "/api/v1/ai/subscriptions/{kind}/login", "/v1/ai/subscriptions/{kind}/login"},
+		{"POST", "/api/v1/ai/subscriptions/{kind}/login/code", "/v1/ai/subscriptions/{kind}/login/code"},
 	} {
 		m := m
 		r.Handle(m.method+" "+m.path, func(w http.ResponseWriter, req *http.Request, a identity.Actor) {
-			p.forward(w, req, a, m.upstream+req.PathValue("rest"))
+			up := m.upstream + req.PathValue("rest")
+			if strings.Contains(up, "{kind}") {
+				up = strings.Replace(up, "{kind}", req.PathValue("kind"), 1)
+			}
+			p.forward(w, req, a, up)
 		})
 	}
 }
@@ -63,13 +80,18 @@ func (p *OrchestratorProxy) forward(w http.ResponseWriter, r *http.Request, a id
 		httpapi.Fail(w, r, problem.New(problem.Forbidden, "insufficient role to manage AI tasks"))
 		return
 	}
+	if strings.HasPrefix(upstreamPath, "/v1/ai/") && r.Method != http.MethodGet && !a.Has(identity.RoleTenantAdmin) {
+		// Подписку подключает только Tenant Admin своей учётной записью (§6.8); оркестратор проверяет повторно.
+		httpapi.Fail(w, r, problem.New(problem.Forbidden, "only Tenant Admin can manage AI subscriptions"))
+		return
+	}
 	if strings.Contains(upstreamPath, "..") || strings.Contains(upstreamPath, "//") || !pathRe.MatchString(upstreamPath) {
 		httpapi.Fail(w, r, problem.New(problem.BadRequest, "invalid path"))
 		return
 	}
 
 	var body io.Reader
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		if err != nil {
 			httpapi.Fail(w, r, problem.New(problem.BadRequest, "cannot read body"))

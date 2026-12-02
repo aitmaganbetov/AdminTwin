@@ -25,6 +25,14 @@ func (g *Gateway) check(req Request, c runbookCheck) (bool, bool, string) {
 		return def
 	}
 	need := func() (bool, bool, string) { return false, false, "facts provider unavailable" }
+	// strArg — значение из args проверки, иначе параметр runbook (например, unit_active для docker.service).
+	strArg := func(name, paramName string) string {
+		if v, ok := c.Args[name].(string); ok && v != "" {
+			return v
+		}
+		return param(paramName)
+	}
+	install, _ := g.Facts.(InstallFacts)
 
 	switch c.Check {
 	case "asset_verified":
@@ -80,8 +88,33 @@ func (g *Gateway) check(req Request, c runbookCheck) (bool, bool, string) {
 		if g.Facts == nil {
 			return need()
 		}
-		ok, err := g.Facts.UnitActive(t, a.ID, param("unit"))
+		ok, err := g.Facts.UnitActive(t, a.ID, strArg("unit", "unit"))
 		return factResult(ok, err, "unit is not active")
+	case "package_installed":
+		if install == nil {
+			return need()
+		}
+		pkg := strArg("package", "package")
+		ok, err := install.PackageInstalled(t, a.ID, pkg)
+		return factResult(ok, err, "package "+pkg+" is not installed")
+	case "packages_consistent":
+		if install == nil {
+			return need()
+		}
+		ok, err := install.PackagesConsistent(t, a.ID)
+		return factResult(ok, err, "dpkg reports broken or half-configured packages")
+	case "docker_container_running":
+		if install == nil {
+			return need()
+		}
+		ok, err := install.DockerContainerRunning(t, a.ID, param("name"))
+		return factResult(ok, err, "container is not running")
+	case "compose_project_running":
+		if install == nil {
+			return need()
+		}
+		ok, err := install.ComposeProjectRunning(t, a.ID, param("name"))
+		return factResult(ok, err, "compose project has no running containers")
 	case "disk_usage_below":
 		if g.Facts == nil {
 			return need()

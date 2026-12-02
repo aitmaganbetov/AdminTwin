@@ -9,6 +9,8 @@
 agents:
   - id: ai-commander
     name: AdminTwin Commander
+    description: >-
+      Координатор: принимает общую задачу («почему сервис отвечает HTTP 502»), собирает контекст объекта, распределяет подзадачи профильным агентам, сводит факты и гипотезы и формирует итог с evidence и степенью уверенности.
     version: 1.0.0
     prompt_version: commander-v1
     allowed_capabilities: [ITSM-001, ITSM-005, SRE-001, NET-011]
@@ -30,9 +32,11 @@ agents:
 
   - id: linux-admin
     name: Linux Admin
+    description: >-
+      Linux-серверы, ВМ и узлы гипервизоров: службы systemd, диски и inode, журналы, нагрузка. Диагностика read-only по SSH; изменения — только предложением runbook (перезапуск службы, очистка журналов) через согласование.
     version: 1.0.0
     prompt_version: linux-admin-v1
-    allowed_capabilities: [SYS-002, SYS-009, SYS-011, SYS-014]
+    allowed_capabilities: [SYS-001, SYS-002, SYS-009, SYS-011, SYS-014, DEV-008]
     allowed_tools:
       - asset.get
       - topology.blast_radius
@@ -42,7 +46,9 @@ agents:
       - linux.service.status
       - linux.disk.usage
       - change.propose
-    allowed_runbooks: [linux.service.restart, linux.logs.rotate_cleanup]
+    allowed_runbooks: [linux.service.restart, linux.logs.rotate_cleanup, linux.package.install,
+                       linux.packages.upgrade, linux.docker.install, docker.container.run,
+                       app.project.deploy, proxmox.vm.create]
     model_profile: claude-primary
     fallback_model_profile: openai-secondary
     required_model_capabilities: [tool_calling]
@@ -52,13 +58,15 @@ agents:
     data_sensitivity_max: pii
     status: active
     routing:
-      asset_types: [linux_host, vm, server]
+      asset_types: [linux_host, vm, server, hypervisor]
       service_kinds: [systemd, nginx]
       alert_types: [disk_usage_high, disk_full, service_down, host_down, high_cpu, high_memory,
                     container_stopped]
 
   - id: network-engineer
     name: Network Engineer
+    description: >-
+      Сетевые устройства и межсетевые экраны: политики FortiGate, интерфейсы, VPN, ошибки upstream/5xx на балансировщиках. Только наблюдение и рекомендации — сетевые изменения в MVP не выполняются.
     version: 1.0.0
     prompt_version: network-engineer-v1
     allowed_capabilities: [NET-006, NET-011, NET-015]
@@ -85,9 +93,11 @@ agents:
 
   - id: devops-engineer
     name: DevOps Engineer
+    description: >-
+      Docker-хосты и приложения: состояние контейнеров, перезапуски, healthcheck, журналы приложений. Предлагает перезапуск контейнера через согласование.
     version: 1.0.0
     prompt_version: devops-engineer-v1
-    allowed_capabilities: [DEV-006]
+    allowed_capabilities: [DEV-006, DEV-008]
     allowed_tools:
       - asset.get
       - topology.blast_radius
@@ -97,7 +107,7 @@ agents:
       - docker.container.inspect
       - linux.service.status
       - change.propose
-    allowed_runbooks: [docker.container.restart]
+    allowed_runbooks: [docker.container.restart, docker.container.run, app.project.deploy]
     model_profile: claude-primary
     fallback_model_profile: openai-secondary
     required_model_capabilities: [tool_calling]
@@ -114,6 +124,8 @@ agents:
 
   - id: dba-engineer
     name: DBA Engineer
+    description: >-
+      PostgreSQL: активность и блокировки, соединения, репликация, медленные запросы, место под данные и WAL. Только наблюдение и рекомендации.
     version: 1.0.0
     prompt_version: dba-engineer-v1
     allowed_capabilities: [DBA-001]

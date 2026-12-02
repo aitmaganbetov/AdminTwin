@@ -9,6 +9,7 @@ import (
 	"github.com/aitmaganbetov/admintwin/connectors/db"
 	"github.com/aitmaganbetov/admintwin/connectors/docker"
 	"github.com/aitmaganbetov/admintwin/connectors/linux"
+	"github.com/aitmaganbetov/admintwin/connectors/snmp"
 	"github.com/aitmaganbetov/admintwin/services/inventory"
 	"github.com/aitmaganbetov/admintwin/services/telemetry"
 )
@@ -16,7 +17,8 @@ import (
 // Poller — периодический опрос метрик активов с Connection и запись в telemetry.Sink:
 // ssh → node_cpu_usage_percent, node_memory_used_percent, node_disk_used_percent{mount};
 // docker_api → container_up{container}, container_restarts_total{container};
-// postgres → pg_connections_total, pg_connections_max, pg_replication_lag_bytes{client}.
+// postgres → pg_connections_total, pg_connections_max, pg_replication_lag_bytes{client};
+// snmpv3 → net_interface_*{interface,if_index}, net_device_uptime_seconds, net_cpu/memory_* (Huawei).
 // Недоступный актив пропускается (журнал), опрос остальных продолжается.
 type Poller struct {
 	s       *Set
@@ -64,29 +66,35 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 	)
 tenants:
 	for _, tid := range p.tenants() {
-		for _, a := range p.s.cfg.Inventory.List(tid) {
-			if a.Connection == nil || a.TenantID != tid {
+		for _, asset := range p.s.cfg.Inventory.List(tid) {
+			if asset.TenantID != tid {
 				continue
 			}
-			switch a.Connection.Method {
-			case linux.Method, docker.Method, db.Method:
-			default:
-				continue
-			}
-			if ctx.Err() != nil {
-				break tenants
-			}
-			sem <- struct{}{}
-			wg.Add(1)
-			go func(a inventory.Asset) {
-				defer func() { <-sem; wg.Done() }()
-				if err := p.pollAsset(ctx, a); err != nil {
-					p.s.log.Warn("metrics poll failed", "tenant_id", a.TenantID, "asset_id", a.ID, "method", a.Connection.Method, "error", err.Error())
-					mu.Lock()
-					errs = append(errs, err)
-					mu.Unlock()
+			for _, conn := range asset.Connections() {
+				switch conn.Method {
+				case linux.Method, docker.Method, db.Method, snmp.Method:
+				default:
+					continue
 				}
-			}(a)
+				v, err := viewFor(&asset, conn.Method)
+				if err != nil {
+					continue
+				}
+				if ctx.Err() != nil {
+					break tenants
+				}
+				sem <- struct{}{}
+				wg.Add(1)
+				go func(a inventory.Asset) {
+					defer func() { <-sem; wg.Done() }()
+					if err := p.pollAsset(ctx, a); err != nil {
+						p.s.log.Warn("metrics poll failed", "tenant_id", a.TenantID, "asset_id", a.ID, "method", a.Connection.Method, "error", err.Error())
+						mu.Lock()
+						errs = append(errs, err)
+						mu.Unlock()
+					}
+				}(*v)
+			}
 		}
 	}
 	wg.Wait()
@@ -108,6 +116,8 @@ func (p *Poller) pollAsset(ctx context.Context, a inventory.Asset) error {
 		samples, err = p.s.docker.Metrics(ctx, a, cred)
 	case db.Method:
 		samples, err = p.s.pg.Metrics(ctx, a, cred)
+	case snmp.Method:
+		samples, err = p.s.snmp.Metrics(ctx, a, cred)
 	}
 	if err != nil {
 		return err

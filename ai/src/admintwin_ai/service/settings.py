@@ -39,6 +39,13 @@ class ServiceSettings(BaseModel):
     port: int = 8090
     ai_config: str | None = None
     offline_fake: bool = False
+    # Подписочные каналы Claude/Codex (§6.7; release gate ADR-007): по умолчанию выключены.
+    subscription_enabled: bool = False
+    # Каталог учётных данных подписок, подключённых из панели (без него — до перезапуска).
+    subscription_dir: str | None = None
+    # Пути к CLI подписок (по умолчанию — встроенный в claude-agent-sdk и `codex` из PATH).
+    claude_cli: str | None = None
+    codex_cli: str | None = None
     # Метаданные вызовов LLM/инструментов — в аудит ядра (POST /api/v1/audit/ai-calls).
     audit_to_core: bool = True
     nats_url: str | None = None
@@ -89,6 +96,10 @@ class ServiceSettings(BaseModel):
             port=int(_num(env, "ADMINTWIN_ORCHESTRATOR_PORT", 8090)),
             ai_config=env.get("ADMINTWIN_AI_CONFIG") or None,
             offline_fake=_bool(env, "ADMINTWIN_AI_OFFLINE_FAKE"),
+            subscription_enabled=_bool(env, "ADMINTWIN_AI_SUBSCRIPTION_ENABLED"),
+            subscription_dir=env.get("ADMINTWIN_AI_SUBSCRIPTION_DIR") or None,
+            claude_cli=env.get("ADMINTWIN_AI_CLAUDE_CLI") or None,
+            codex_cli=env.get("ADMINTWIN_AI_CODEX_CLI") or None,
             audit_to_core=env.get("ADMINTWIN_AUDIT_TO_CORE", "true").lower() != "false",
             nats_url=env.get("ADMINTWIN_NATS_URL") or None,
             tenant_policies=env.get("ADMINTWIN_TENANT_POLICIES") or None,

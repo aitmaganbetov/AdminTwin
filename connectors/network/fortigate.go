@@ -97,7 +97,7 @@ func (c *Connector) client(conn *inventory.Connection, cred gateway.Credential) 
 	if sn == "" {
 		sn = host
 	}
-	tc, err := common.TLSConfig(common.TLSOptions{ServerName: sn, SkipVerify: conn.TLSSkipVerify, Component: "fortigate", Address: host}, cred, c.o.Logger)
+	tc, err := common.TLSConfig(common.TLSOptions{ServerName: sn, SkipVerify: conn.TLSSkipVerify, PinSHA256: conn.TLSFingerprint, Component: "fortigate", Address: host}, cred, c.o.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +340,7 @@ func (collector) Method() string { return Method }
 
 // Collect — актив firewall: hostname, модель, прошивка, серийный номер, интерфейсы, IPsec-туннели.
 func (k collector) Collect(ctx context.Context, t discovery.Target, cred discovery.Credential) (discovery.Observation, error) {
-	conn := &inventory.Connection{Method: Method, Address: t.Address, Port: t.Port, CredentialRef: t.CredentialRef, TLSServerName: t.TLSServerName}
+	conn := &inventory.Connection{Method: Method, Address: t.Address, Port: t.Port, CredentialRef: t.CredentialRef, TLSServerName: t.TLSServerName, TLSFingerprint: t.TLSFingerprint}
 	cl, err := k.c.client(conn, common.FromDiscovery(cred))
 	if err != nil {
 		return discovery.Observation{}, err

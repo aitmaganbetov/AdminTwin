@@ -208,6 +208,9 @@ func (c *Connector) readTemplate(a []string) bool {
 }
 
 func (c *Connector) writeTemplate(a []string) bool {
+	if c.installTemplate(a) {
+		return true
+	}
 	if len(a) == 3 && a[0] == "systemctl" && a[1] == "restart" {
 		return validUnit(a[2]) && slices.Contains(c.o.RestartUnits, a[2])
 	}

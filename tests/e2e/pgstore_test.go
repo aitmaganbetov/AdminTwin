@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,7 +81,17 @@ func TestPostgresStore(t *testing.T) {
 	entriesBefore := len(a1.Audit.Entries(tenantA))
 
 	// --- «Рестарт»: экземпляр 2 на той же БД, пока исполнение в экземпляре 1 висит ---
+	// Профиль доступа мастера «Оборудование и ВМ» (метаданные и ссылка на секрет) переживает рестарт (0006_infra_state).
+	prof := e1.do(adminA, "POST", "/api/v1/infra/profiles", map[string]any{"name": "pg persisted ssh", "kind": "ssh_password", "username": "ops", "password": "pg-persist-secret-1"})
+	if prof.Status != 201 && prof.Status != 200 {
+		t.Fatalf("create profile: %d %s", prof.Status, prof.Raw)
+	}
+
 	a2, e2 := mk()
+	if got := e2.do(adminA, "GET", "/api/v1/infra/profiles", nil); !strings.Contains(got.Raw, prof.str("id")) || !strings.Contains(got.Raw, "pg persisted ssh") ||
+		strings.Contains(got.Raw, "pg-persist-secret-1") {
+		t.Fatalf("infra profile must survive restart without the secret in the API: %s", got.Raw)
+	}
 	if got := e2.do(engineerA, "GET", "/api/v1/changes/"+closedID, nil); got.str("status") != "closed" {
 		t.Fatalf("closed change must survive restart: %s", got.Raw)
 	}

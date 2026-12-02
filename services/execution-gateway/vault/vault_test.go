@@ -86,6 +86,19 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"lease_id": "", "lease_duration": 0,
 			"data": map[string]any{"data": d, "metadata": map[string]any{"version": 3}}})
+	case strings.HasPrefix(path, "kv/data/") && r.Method == http.MethodPost:
+		var body struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Data == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.secrets[strings.TrimPrefix(path, "kv/data/")] = body.Data
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"version": 1}})
+	case strings.HasPrefix(path, "kv/data/") && r.Method == http.MethodDelete:
+		delete(f.secrets, strings.TrimPrefix(path, "kv/data/"))
+		w.WriteHeader(http.StatusNoContent)
 	case strings.HasPrefix(path, "database/creds/") && r.Method == http.MethodGet:
 		role := strings.TrimPrefix(path, "database/creds/")
 		d, ok := f.dynamic[role]
@@ -325,3 +338,39 @@ func TestEmptySecretRejected(t *testing.T) {
 
 // Брокер удовлетворяет интерфейсу Gateway.
 var _ gateway.CredentialBroker = (*Broker)(nil)
+
+// Онбординг учётки из мастера: запись в KV v2 → read-only учётка читается по той же ссылке;
+// чужой tenant и не-KV пути отклоняются; секрет не попадает в журнал брокера.
+func TestPutSecretRoundTrip(t *testing.T) {
+	f := newFake()
+	b, _, logs := newBroker(t, f, nil)
+	ctx := context.Background()
+	ref := "kv/data/tenants/" + tenant + "/profiles/p1"
+	data := map[string]any{"readonly": map[string]any{"username": "ro", "password": "S3cr3t-pw"}}
+	if err := b.PutSecret(ctx, tenant, ref, data); err != nil {
+		t.Fatal(err)
+	}
+	c, err := b.ReadOnly(ctx, tenant, ref)
+	if err != nil || c.Username != "ro" || c.Password != "S3cr3t-pw" {
+		t.Fatalf("readonly after put: %v %q", err, c.Username)
+	}
+	// Учётки исполнения в профиле нет — Lease отказывает (fail closed).
+	if _, err := b.Lease(ctx, tenant, "a", ref, time.Minute); !errors.Is(err, ErrEmptySecret) {
+		t.Fatalf("lease without execution credential: %v", err)
+	}
+	if err := b.PutSecret(ctx, other, ref, data); !errors.Is(err, ErrBadRef) {
+		t.Fatalf("foreign tenant write: %v", err)
+	}
+	if err := b.PutSecret(ctx, tenant, "database/creds/"+tenant+"-x", data); !errors.Is(err, ErrBadRef) {
+		t.Fatalf("non-KV write: %v", err)
+	}
+	if strings.Contains(logs.String(), "S3cr3t-pw") {
+		t.Fatal("secret leaked into broker log")
+	}
+	if err := b.DeleteSecret(ctx, tenant, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ReadOnly(ctx, tenant, ref); !errors.Is(err, ErrNoReadOnly) {
+		t.Fatalf("after delete: %v", err)
+	}
+}

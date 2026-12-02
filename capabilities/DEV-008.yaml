@@ -1,0 +1,28 @@
+# Развёртывание приложений (Приложение B, DEV-008): контейнер из образа и проект из Git через docker compose.
+# Запуск стороннего кода — только по согласованию человеком (normal change, без autonomous).
+capability_id: DEV-008
+version: 1.0.0
+domain: devops
+name: Развёртывание приложений — контейнер из образа, проект из Git (compose)
+tier: P1a
+mode: build
+owner_agent: devops-engineer
+supporting_agents: [ai-commander, linux-admin]
+standards: [STD-14, STD-19]
+operations:
+  - {level: observe,   tool: linux.service.status}
+  - {level: diagnose,  tool: logs.search}
+  - {level: recommend, tool: topology.blast_radius}
+  - {level: propose,   tool: change.propose}
+  - {level: execute,   runbook: docker.container.run}
+  - {level: execute,   runbook: app.project.deploy}
+  - {level: verify,    runbook_step: docker.container.run.post_check}
+  - {level: verify,    runbook_step: app.project.deploy.post_check}
+asset_types: [linux_host, vm, docker_host]
+preconditions: [asset_verified, service_owner_known]
+risk: medium
+autonomy_ceiling: operator
+approval_policy: matrix_11_4
+evidence_schema: [change_id, execution_log, container_state_after]
+tests: [connectors/linux/install_test.go, tests/e2e/install_runbooks_test.go]
+lifecycle_state: in_development

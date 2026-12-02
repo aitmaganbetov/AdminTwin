@@ -27,7 +27,7 @@ type EvidenceSink interface {
 }
 
 // KnownMethods — методы сбора (§8.1); выполнимы только методы с зарегистрированным Collector.
-var KnownMethods = []string{"ssh", "docker_api", "postgres", "fortigate_api", "snmpv3", "winrm"}
+var KnownMethods = []string{"ssh", "docker_api", "postgres", "fortigate_api", "proxmox_api", "snmpv3", "winrm"}
 
 // Ограничения Scope Document и заданий.
 const (
@@ -45,6 +45,7 @@ const (
 var (
 	nameRe    = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} ._:-]{0,127}$`)
 	credRefRe = regexp.MustCompile(`^[a-z0-9][a-z0-9/_.-]{0,255}$`)
+	attrKeyRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 )
 
 // Config — параметры сервиса.
@@ -69,6 +70,12 @@ type Service struct {
 	now      func() time.Time
 	// OnCMDBChange вызывается после изменения CMDB (например, InventoryResolver.Invalidate).
 	OnCMDBChange func()
+	// CredentialAllowed — дополнительное правило для ссылки на учётку вне CredentialRefs scope:
+	// профиль доступа, созданный самим инициатором (он и так знает секрет — направить чужой секрет на
+	// подставной хост нельзя). nil — только CredentialRefs scope.
+	CredentialAllowed func(tenantID, actorRef, ref string) bool
+	// OnJobDone вызывается после завершения задания (обновление записей подключений).
+	OnJobDone func(job *Job)
 }
 
 // New создаёт сервис. creds — источник read-only учёток (Vault); collectors — реализации connectors/*.
@@ -277,7 +284,11 @@ func (s *Service) ApproveScope(a identity.Actor, id string) (*Scope, error) {
 type JobInput struct {
 	ScopeID string        `json:"scope_id"`
 	Targets []TargetInput `json:"targets"`
+	// ConnectionID — подключение мастера «Добавить подключение» (необязательно).
+	ConnectionID string `json:"connection_id,omitempty"`
 }
+
+var connIDRe = regexp.MustCompile(`^[0-9a-f-]{36}$`)
 
 func (s *Service) deny(a identity.Actor, scopeID, reason string, extra map[string]any) error {
 	data := map[string]any{"scope_id": scopeID, "reason": reason}
@@ -303,51 +314,43 @@ func (s *Service) CreateJob(ctx context.Context, a identity.Actor, in JobInput) 
 	if len(in.Targets) == 0 || len(in.Targets) > MaxTargetsPerJob {
 		return nil, invalid("targets", "1..%d targets required", MaxTargetsPerJob)
 	}
+	if in.ConnectionID != "" && !connIDRe.MatchString(in.ConnectionID) {
+		return nil, invalid("connection_id", "must be a uuid")
+	}
+	sc, targets, err := s.authorize(a, a.Ref(), in.ScopeID, in.Targets)
+	if err != nil {
+		return nil, err
+	}
+	return s.startJob(ctx, a, sc, targets, in.ConnectionID)
+}
+
+// ScheduledActor — инициатор плановых повторных обнаружений (журнал, created_by заданий).
+var ScheduledActor = identity.Actor{ID: "discovery-scheduler", Kind: identity.KindService}
+
+// CreateScheduledJob — плановое повторное обнаружение сохранённого подключения (системный запуск, только
+// чтение). Проверки те же, что у CreateJob: активный утверждённый scope, адрес в диапазонах, метод,
+// учётка — из scope или профиль владельца подключения (owner — его создатель). Находки, требующие
+// подтверждения (смена учётки подключения и т. п.), по-прежнему применяет только человек.
+func (s *Service) CreateScheduledJob(ctx context.Context, tenantID, owner string, in JobInput) (*Job, error) {
+	if len(in.Targets) == 0 || len(in.Targets) > MaxTargetsPerJob {
+		return nil, invalid("targets", "1..%d targets required", MaxTargetsPerJob)
+	}
+	if !connIDRe.MatchString(in.ConnectionID) {
+		return nil, invalid("connection_id", "must be a uuid")
+	}
+	a := ScheduledActor
+	a.TenantID = tenantID
+	sc, targets, err := s.authorize(a, owner, in.ScopeID, in.Targets)
+	if err != nil {
+		return nil, err
+	}
+	return s.startJob(ctx, a, sc, targets, in.ConnectionID)
+}
+
+func (s *Service) startJob(ctx context.Context, a identity.Actor, sc *Scope, targets []TargetInput, connectionID string) (*Job, error) {
+	in := JobInput{ConnectionID: connectionID}
 	now := s.now().UTC()
-	sc, ok := s.repo.GetScope(a.TenantID, in.ScopeID)
-	if !ok || !sc.Active(now) {
-		return nil, s.deny(a, in.ScopeID, "no active approved scope document", nil)
-	}
-	if len(sc.prefixes) == 0 {
-		sc.prefixes, _, _ = parseRanges(sc.Ranges)
-	}
-	targets := make([]TargetInput, 0, len(in.Targets))
-	for i, t := range in.Targets {
-		f := fmt.Sprintf("targets[%d]", i)
-		ip, err := netip.ParseAddr(strings.TrimSpace(t.Address))
-		if err != nil {
-			// hostname не проверяется на принадлежность диапазону без DNS — отклоняем.
-			return nil, invalid(f+".address", "must be an IP address")
-		}
-		if !sc.Contains(ip) {
-			return nil, s.deny(a, sc.ID, "target outside scope ranges", map[string]any{"target": ip.String()})
-		}
-		if !sc.AllowsMethod(t.Method) {
-			return nil, s.deny(a, sc.ID, "method not allowed by scope", map[string]any{"target": ip.String(), "method": t.Method})
-		}
-		s.mu.Lock()
-		_, hasCollector := s.collectors[t.Method]
-		s.mu.Unlock()
-		if !hasCollector {
-			return nil, invalid(f+".method", "no collector registered for method %q", t.Method)
-		}
-		if t.Port < 0 || t.Port > 65535 {
-			return nil, invalid(f+".port", "must be 1..65535")
-		}
-		if !credRefRe.MatchString(t.CredentialRef) {
-			return nil, invalid(f+".credential_ref", "Vault reference is required")
-		}
-		if !slices.Contains(sc.CredentialRefs, t.CredentialRef) {
-			// Учётные данные — только из утверждённого scope: иначе их можно отправить на подставной хост.
-			return nil, s.deny(a, sc.ID, "credential_ref not approved for this scope", map[string]any{"target": ip.String(), "credential_ref": t.CredentialRef})
-		}
-		if len(t.HostKey) > 4096 || len(t.TLSServerName) > 255 {
-			return nil, invalid(f, "host_key/tls_server_name too long")
-		}
-		t.Address = ip.Unmap().String()
-		targets = append(targets, t)
-	}
-	job := &Job{ID: newID(), TenantID: a.TenantID, ScopeID: sc.ID, Status: JobQueued, Targets: targets, Results: []TargetResult{}, Findings: []Finding{}, CreatedBy: a.Ref(), CreatedAt: now}
+	job := &Job{ID: newID(), TenantID: a.TenantID, ScopeID: sc.ID, ConnectionID: in.ConnectionID, Status: JobQueued, Targets: targets, Results: []TargetResult{}, Findings: []Finding{}, CreatedBy: a.Ref(), CreatedAt: now}
 	if err := s.repo.PutJob(job); err != nil {
 		return nil, err
 	}
@@ -358,6 +361,142 @@ func (s *Service) CreateJob(ctx context.Context, a identity.Actor, in JobInput) 
 		s.run(context.WithoutCancel(ctx), *sc, job.ID, a)
 	}()
 	return job, nil
+}
+
+// authorize проверяет scope и цели: активный утверждённый scope, адрес в диапазонах, метод разрешён и
+// имеет сборщик, учётка — из scope или собственный профиль credOwner (инициатора; для планового запуска —
+// владельца подключения). Отказы журналируются (403).
+func (s *Service) authorize(a identity.Actor, credOwner string, scopeID string, in []TargetInput) (*Scope, []TargetInput, error) {
+	now := s.now().UTC()
+	sc, ok := s.repo.GetScope(a.TenantID, scopeID)
+	if !ok || !sc.Active(now) {
+		return nil, nil, s.deny(a, scopeID, "no active approved scope document", nil)
+	}
+	if len(sc.prefixes) == 0 {
+		sc.prefixes, _, _ = parseRanges(sc.Ranges)
+	}
+	targets := make([]TargetInput, 0, len(in))
+	for i, t := range in {
+		f := fmt.Sprintf("targets[%d]", i)
+		ip, err := netip.ParseAddr(strings.TrimSpace(t.Address))
+		if err != nil {
+			// hostname не проверяется на принадлежность диапазону без DNS — отклоняем.
+			return nil, nil, invalid(f+".address", "must be an IP address")
+		}
+		if !sc.Contains(ip) {
+			return nil, nil, s.deny(a, sc.ID, "target outside scope ranges", map[string]any{"target": ip.String()})
+		}
+		if !sc.AllowsMethod(t.Method) {
+			return nil, nil, s.deny(a, sc.ID, "method not allowed by scope", map[string]any{"target": ip.String(), "method": t.Method})
+		}
+		s.mu.Lock()
+		_, hasCollector := s.collectors[t.Method]
+		s.mu.Unlock()
+		if !hasCollector {
+			return nil, nil, invalid(f+".method", "no collector registered for method %q", t.Method)
+		}
+		if t.Port < 0 || t.Port > 65535 {
+			return nil, nil, invalid(f+".port", "must be 1..65535")
+		}
+		if !credRefRe.MatchString(t.CredentialRef) {
+			return nil, nil, invalid(f+".credential_ref", "Vault reference is required")
+		}
+		if !slices.Contains(sc.CredentialRefs, t.CredentialRef) &&
+			(s.CredentialAllowed == nil || !s.CredentialAllowed(a.TenantID, credOwner, t.CredentialRef)) {
+			// Учётные данные — только из утверждённого scope (или собственный профиль инициатора):
+			// иначе чужой секрет можно отправить на подставной хост.
+			return nil, nil, s.deny(a, sc.ID, "credential_ref not approved for this scope", map[string]any{"target": ip.String(), "credential_ref": t.CredentialRef})
+		}
+		if len(t.HostKey) > 4096 || len(t.TLSServerName) > 255 {
+			return nil, nil, invalid(f, "host_key/tls_server_name too long")
+		}
+		if t.TLSFingerprint != "" {
+			fp, ok := NormalizeFingerprint(t.TLSFingerprint)
+			if !ok {
+				return nil, nil, invalid(f, "tls_fingerprint must be a SHA-256 fingerprint (64 hex digits)")
+			}
+			t.TLSFingerprint = fp
+		}
+		t.Address = ip.Unmap().String()
+		targets = append(targets, t)
+	}
+	return sc, targets, nil
+}
+
+// Authorize — проверка цели по scope без сбора (мастер подключения: перед чтением ключа хоста и
+// сохранением подключения). Права — как у запуска discovery.
+func (s *Service) Authorize(a identity.Actor, scopeID string, t TargetInput) (TargetInput, error) {
+	if err := httpapi.RequireHuman(a); err != nil {
+		return TargetInput{}, err
+	}
+	if err := httpapi.RequireAny(a, identity.RoleTenantAdmin, identity.RoleEngineer); err != nil {
+		return TargetInput{}, err
+	}
+	_, ts, err := s.authorize(a, a.Ref(), scopeID, []TargetInput{t})
+	if err != nil {
+		return TargetInput{}, err
+	}
+	return ts[0], nil
+}
+
+// Collector — сборщик метода (проверка связи зарегистрированного объекта).
+func (s *Service) Collector(method string) (Collector, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.collectors[method]
+	return c, ok
+}
+
+// Credentials — источник read-only учёток.
+func (s *Service) Credentials() CredentialSource { return s.creds }
+
+// PutScope сохраняет scope напрямую (только dev-фикстуры: утверждённый scope лабораторного стенда).
+func (s *Service) PutScope(sc Scope) error {
+	if _, _, err := parseRanges(sc.Ranges); err != nil {
+		return err
+	}
+	return s.repo.PutScope(sc)
+}
+
+// PreviewResult — проверка связи и предварительный список объектов (без записи в CMDB).
+type PreviewResult struct {
+	Result   TargetResult `json:"result"`
+	Findings []Finding    `json:"findings"`
+	Summary  Summary      `json:"summary"`
+}
+
+// Preview — мастер подключения: реальный запрос сборщика к одной цели в пределах scope, классификация
+// ошибки и сверка с CMDB без применения. Права — как у запуска discovery; журналируется.
+func (s *Service) Preview(ctx context.Context, a identity.Actor, scopeID string, t TargetInput) (*PreviewResult, error) {
+	if err := httpapi.RequireHuman(a); err != nil {
+		return nil, err
+	}
+	if err := httpapi.RequireAny(a, identity.RoleTenantAdmin, identity.RoleEngineer); err != nil {
+		return nil, err
+	}
+	sc, targets, err := s.authorize(a, a.Ref(), scopeID, []TargetInput{t})
+	if err != nil {
+		return nil, err
+	}
+	t = targets[0]
+	obs, cerr := s.collect(ctx, a.TenantID, t)
+	out := &PreviewResult{Findings: []Finding{}}
+	tr := TargetResult{Address: t.Address, Method: t.Method, Status: "ok", Confidence: obs.Confidence, Objects: len(obs.Assets)}
+	if cerr != nil {
+		tr = errorResult(t, cerr)
+	} else {
+		out.Findings = s.reconcile(sc, []collected{{target: t, obs: obs}})
+		out.Summary = summarize(out.Findings)
+	}
+	out.Result = tr
+	s.auditLog(a.TenantID, a.Ref(), "discovery.preview", "discovery_scope", sc.ID, map[string]any{
+		"target": t.Address, "method": t.Method, "status": tr.Status, "error_class": tr.ErrorClass, "objects": tr.Objects})
+	return out, nil
+}
+
+func errorResult(t TargetInput, err error) TargetResult {
+	class := Classify(err)
+	return TargetResult{Address: t.Address, Method: t.Method, Status: "error", Error: truncate(err.Error(), 300), ErrorClass: class, Hint: ClassHint(class)}
 }
 
 // GetJob — статус задания.
@@ -427,12 +566,13 @@ func (s *Service) run(ctx context.Context, sc Scope, jobID string, a identity.Ac
 	for _, r := range results {
 		tr := TargetResult{Address: r.target.Address, Method: r.target.Method, Status: "ok", Confidence: r.obs.Confidence, Objects: len(r.obs.Assets)}
 		if r.err != nil {
-			tr.Status, tr.Error, tr.Confidence, tr.Objects = "error", truncate(r.err.Error(), 300), 0, 0
+			tr = errorResult(r.target, r.err)
 		}
 		job.Results = append(job.Results, tr)
 	}
 	job.Findings = s.reconcile(&sc, results)
 	s.applyConfident(job)
+	s.stamp(job, results)
 	job.Summary = summarize(job.Findings)
 	finished := s.now().UTC()
 	job.FinishedAt = &finished
@@ -446,6 +586,9 @@ func (s *Service) run(ctx context.Context, sc Scope, jobID string, a identity.Ac
 		"status": job.Status, "new": job.Summary.New, "changed": job.Summary.Changed, "missing": job.Summary.Missing,
 		"pending_confirmation": job.Summary.PendingConfirmation, "evidence_id": job.EvidenceID,
 	})
+	if s.OnJobDone != nil {
+		s.OnJobDone(job.clone())
+	}
 }
 
 func (s *Service) collect(ctx context.Context, tenantID string, t TargetInput) (Observation, error) {
@@ -464,7 +607,7 @@ func (s *Service) collect(ctx context.Context, tenantID string, t TargetInput) (
 	if err != nil {
 		return Observation{}, fmt.Errorf("credential unavailable")
 	}
-	obs, err := c.Collect(cctx, Target{TenantID: tenantID, Address: t.Address, Port: t.Port, Method: t.Method, CredentialRef: t.CredentialRef, HostKey: t.HostKey, TLSServerName: t.TLSServerName}, cred)
+	obs, err := c.Collect(cctx, Target{TenantID: tenantID, Address: t.Address, Port: t.Port, Method: t.Method, CredentialRef: t.CredentialRef, HostKey: t.HostKey, TLSServerName: t.TLSServerName, TLSFingerprint: t.TLSFingerprint}, cred)
 	if err != nil {
 		return Observation{}, err
 	}
@@ -592,6 +735,7 @@ func (s *Service) Confirm(a identity.Actor, jobID string, in ConfirmInput) (*Job
 		confirmed = append(confirmed, k)
 	}
 	s.applyAllDeps(job)
+	s.stamp(job, nil)
 	job.Summary = summarize(job.Findings)
 	if err := s.repo.PutJob(job); err != nil {
 		return nil, err

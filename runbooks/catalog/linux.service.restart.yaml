@@ -1,11 +1,14 @@
 # ТЗ §11.3 (MVP runbooks): allowlist служб; rollback none + compensation.
 id: linux.service.restart
-version: 1.0.0
+version: 1.1.0
 title: Перезапуск службы systemd
 risk: low
 change_type_default: standard
 scope:
   - asset_type: linux_host
+  # ВМ с гостевым доступом по SSH (найдена гипервизором и подключена в гостевую ОС). Без SSH-подключения
+  # движок ssh_argv не исполняет шаг (fail closed): доступа «через гипервизор» для этого runbook нет.
+  - asset_type: vm
 modes_allowed: [operator, autonomous]
 parameters:
   unit:

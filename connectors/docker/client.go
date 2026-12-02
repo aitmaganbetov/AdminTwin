@@ -110,7 +110,7 @@ func dial(conn *inventory.Connection, cred gateway.Credential, o Options) (*clie
 		if sn == "" {
 			sn = host
 		}
-		tc, err := common.TLSConfig(common.TLSOptions{ServerName: sn, SkipVerify: conn.TLSSkipVerify, RequireClientCert: true,
+		tc, err := common.TLSConfig(common.TLSOptions{ServerName: sn, SkipVerify: conn.TLSSkipVerify, PinSHA256: conn.TLSFingerprint, RequireClientCert: true,
 			Component: "docker", Address: host}, cred, o.Logger)
 		if err != nil {
 			return nil, err

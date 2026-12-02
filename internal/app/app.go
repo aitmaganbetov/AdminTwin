@@ -90,16 +90,16 @@ type App struct {
 	Tools       *toolsvc.Service
 	Metrics     *metrics.Registry
 	// auditState — результат последней фоновой верификации цепочек.
-	auditMu    sync.Mutex
+	auditMu sync.Mutex
 	// rescanEvery — период планового повторного обнаружения подключений (0 — выключено).
 	rescanEvery time.Duration
-	auditValid map[string]bool
-	Telemetry  *telemetry.Service
-	Incidents  *incidents.Service
-	Discovery  *discovery.Service
-	Infra      *infra.Service
-	Desk       *agentdesk.Desk
-	Connectors *connectors.Set
+	auditValid  map[string]bool
+	Telemetry   *telemetry.Service
+	Incidents   *incidents.Service
+	Discovery   *discovery.Service
+	Infra       *infra.Service
+	Desk        *agentdesk.Desk
+	Connectors  *connectors.Set
 	// pendingScopes — утверждённые scope из dev-фикстур (лабораторный стенд), применяются после сборки discovery.
 	pendingScopes []discovery.Scope
 	resolver      *telemetry.InventoryResolver

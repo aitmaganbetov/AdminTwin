@@ -27,7 +27,7 @@
 | NATS JetStream (шина агентов) | nats-server 2.10.22 | **проверено** (`ai/tests/test_bus_nats.py` с реальным сервером) |
 | VictoriaMetrics / Loki | VM 1.106, Loki 3.3 | эмуляция (`services/telemetry`, httptest) |
 | Kubernetes (манифесты) | 1.30 | схемы проверены `kubeconform -strict`; на кластере не разворачивалось |
-| Go / Python / Node.js | Go 1.24, Python 3.13, Node.js 22 | **проверено** (CI) |
+| Go / Python / Node.js | Go 1.26, Python 3.13, Node.js 22 | **проверено** (CI) |
 | Браузеры UI | Chromium (Playwright) | **проверено** (`apps/web/scripts/smoke.cjs`, `apps/web/scripts/infra-e2e.cjs`) |
 
 ## Создание ВМ в Proxmox VE (runbook `proxmox.vm.create`)
